@@ -1,0 +1,35 @@
+# Run by hand from the Actions tab: tests, then the package to PyPI (a trusted publisher, through this run's
+# GitHub OIDC token), then server.json to the official MCP Registry (namespace io.github.<owner>, the same
+# token). No secret is kept. A release is the version in __init__.py and server.json, raised in both.
+name: Release
+on: workflow_dispatch
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  pypi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: pip install build pytest && python -m pytest -q tests && python -m build
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+  registry:
+    needs: pypi
+    runs-on: ubuntu-latest
+    env:
+      VERSION: v1.8.11
+      SHA256: 99fbd857ae2277e5e4a4a2cddc7f4d3e64612c6f90950f44584c3539c9df854f
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8  # v5.0.0
+      - name: Install mcp-publisher
+        run: |
+          curl -sSfL -o mcp-publisher.tar.gz "https://github.com/modelcontextprotocol/registry/releases/download/$VERSION/mcp-publisher_linux_amd64.tar.gz"
+          echo "$SHA256  mcp-publisher.tar.gz" | sha256sum -c -
+          tar xzf mcp-publisher.tar.gz mcp-publisher
+      - run: ./mcp-publisher login github-oidc
+      - name: Publish, once PyPI shows the new version
+        run: |
+          for i in 1 2 3 4 5 6; do ./mcp-publisher publish && exit 0; sleep 30; done; exit 1

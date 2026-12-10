@@ -1,0 +1,36 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Spyridon-Pikoulas/youtube-transcript-cloud",
+  "title": "Video Transcripts (cloud)",
+  "description": "Transcripts of YouTube, TikTok, Instagram Reels, podcasts and other videos, read on Apify",
+  "version": "0.2.0",
+  "repository": {
+    "url": "https://github.com/Spyridon-Pikoulas/youtube-transcript-cloud",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "youtube-transcript-cloud",
+      "version": "0.2.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "APIFY_TOKEN",
+          "description": "Your Apify API token, from Settings → API & Integrations at apify.com",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

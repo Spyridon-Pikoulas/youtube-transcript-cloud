@@ -1,0 +1,36 @@
+[project]
+name = "youtube-transcript-cloud"
+dynamic = ["version"]
+description = "YouTube transcripts that keep working on AWS, GCP, Vercel and other cloud servers: compatible with youtube-transcript-api, read through an Apify Actor, with a CLI and an MCP server that also transcribes TikTok, Instagram Reels, podcasts and other videos"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Spyridon Pikoulas" }]
+requires-python = ">=3.9"
+dependencies = []
+keywords = ["youtube", "youtube-transcript", "youtube-transcript-api", "transcript", "subtitles", "captions",
+            "mcp", "llm", "rag", "apify", "tiktok-transcript", "instagram-reels",
+            "podcast-transcript", "whisper", "speech-to-text"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: Multimedia :: Video",
+    "Topic :: Text Processing",
+]
+
+[project.urls]
+Homepage = "https://github.com/Spyridon-Pikoulas/youtube-transcript-cloud"
+Actor = "https://apify.com/pikoulas/youtube-transcripts"
+
+[project.scripts]
+youtube-transcript-cloud = "youtube_transcript_cloud.cli:main"
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/youtube_transcript_cloud/__init__.py"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
