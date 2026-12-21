@@ -4,30 +4,35 @@ Tools: `get_youtube_transcript`, and each speech-to-text Actor's in `SPEECH`."""
 from __future__ import annotations
 
 import json
+import re
 import sys
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import __version__, runs
-from .api import YouTubeTranscriptApi
+from .api import YouTubeTranscriptApi, video_id_of
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 TIMESTAMPS = {"type": "boolean", "description": "Each line with its start time, [mm:ss]"}
-MINUTES = {"type": "integer", "description": "Transcribe only the first minutes, and pay only for those"}
+MINUTES = {"type": "integer", "minimum": 1, "description": "Limit the recording to this many minutes. "
+           "Start, proxy and flat publisher fees can still apply."}
+BILLABLE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True}
 YOUTUBE = {
     "name": "get_youtube_transcript",
     "description": "The transcript of a YouTube video (or Short) from its captions, with its title, channel and "
-                   "language. Optionally each line with its start time.",
+                   "language. Starts a paid Apify run.",
     "inputSchema": {
         "type": "object",
         "properties": {
             "video": {"type": "string", "description": "A YouTube video URL or ID"},
-            "languages": {"type": "array", "items": {"type": "string"},
+            "languages": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1},
                           "description": "Caption languages to prefer, in order, e.g. [\"de\", \"en\"]. Default: en, "
                                          "else the video's own language"},
             "timestamps": TIMESTAMPS,
         },
         "required": ["video"],
+        "additionalProperties": False,
     },
-    "annotations": {"readOnlyHint": True, "openWorldHint": True},
+    "annotations": BILLABLE,
 }
 # Each speech tool: its MCP definition, the Actor it runs, the Actor's input from the tool's arguments, and the
 # heading of the transcript from the Actor's item.
@@ -35,47 +40,114 @@ SPEECH = {
     "get_tiktok_transcript": (
         "The transcript of a TikTok video from its captions, or by speech-to-text (Whisper) when it has none "
         "and `speech_to_text` is on, with its author, description and language.",
-        {"video": {"type": "string", "description": "A TikTok video URL, or a vm.tiktok.com short link"},
+        {"video": {"type": "string", "description": "One TikTok video URL, short link or numeric video ID"},
          "speech_to_text": {"type": "boolean", "description": "Transcribe the sound of a video without captions "
                                                               "(charged per minute)"},
          "timestamps": TIMESTAMPS},
         "pikoulas~tiktok-transcripts",
-        lambda a: {"videos": [a["video"]], "speechToText": bool(a.get("speech_to_text"))},
+        lambda a: {"videos": [tiktok(a["video"])], "speechToText": a.get("speech_to_text", False)},
         lambda i: (f"TikTok video by @{i.get('authorUsername')}", i.get("description"))),
     "get_instagram_transcript": (
         "The transcript of an Instagram Reel or video post by speech-to-text (Whisper), with its author, caption, "
-        "hook (the first 3 seconds' line) and language.",
+        "language and hook if a line starts in the first three seconds.",
         {"reel": {"type": "string", "description": "A reel or video post URL (instagram.com/reel/...), or its "
                                                    "shortcode"},
          "timestamps": TIMESTAMPS},
         "pikoulas~instagram-transcripts",
-        lambda a: {"reels": [a["reel"]]},
+        lambda a: {"reels": [instagram(a["reel"])]},
         lambda i: (f"Instagram reel by @{i.get('authorUsername')}", i.get("caption"))),
     "transcribe_video": (
-        "The transcript of a video or audio page by speech-to-text (Whisper): Loom, TED, SoundCloud, Vimeo, X, "
-        "news sites and about 1,000 others, or a direct media file URL, with its title and language.",
+        "Transcribe one public recording using Whisper. Give a direct media link or a supported page "
+        "such as Loom, TED or SoundCloud. No live streams, Vimeo pages or X.",
         {"url": {"type": "string", "description": "The page of one video or audio, or a media file's URL"},
          "max_minutes": MINUTES, "timestamps": TIMESTAMPS},
         "pikoulas~video-transcriber",
-        lambda a: {"urls": [a["url"]], "maxVideosPerUrl": 1, **minutes(a, "maxMinutesPerVideo")},
+        lambda a: {"urls": [recording(a["url"])], "maxVideosPerUrl": 1, **minutes(a, "maxMinutesPerVideo")},
         lambda i: (i.get("title") or i.get("url"), i.get("uploader"))),
     "get_podcast_transcript": (
         "The transcript of a podcast episode: the publisher's own where the feed has one, else by speech-to-text "
         "(Whisper), with the show, episode title and language. A show's URL gives its newest episode.",
-        {"episode": {"type": "string", "description": "An Apple Podcasts episode URL (with ?i=...) or show URL"},
+        {"episode": {"type": "string", "description": "An Apple Podcasts episode or show URL, RSS feed or audio link"},
          "max_minutes": MINUTES, "timestamps": TIMESTAMPS},
         "pikoulas~podcast-transcripts",
-        lambda a: {"podcasts": [a["episode"]], "maxEpisodes": 1, **minutes(a, "maxMinutesPerEpisode")},
+        lambda a: {"podcasts": [episode(a["episode"])], "maxEpisodes": 1, **minutes(a, "maxMinutesPerEpisode")},
         lambda i: (f"{i.get('podcastTitle')}: {i.get('episodeTitle')}", i.get("publishedAt"))),
 }
-TOOLS = [YOUTUBE] + [{"name": name, "description": description,
-                      "inputSchema": {"type": "object", "properties": properties, "required": [next(iter(properties))]},
-                      "annotations": {"readOnlyHint": True, "openWorldHint": True}}
+TOOLS = [YOUTUBE] + [{"name": name, "description": description + " Starts a paid Apify run.",
+                      "inputSchema": {"type": "object", "properties": properties, "required": [next(iter(properties))],
+                                      "additionalProperties": False},
+                      "annotations": BILLABLE}
                      for name, (description, properties, *_) in SPEECH.items()]
 
 
+def url_parts(value: str):
+    value = value.strip()
+    u = urlsplit(value if "://" in value else "https://" + value)
+    if (u.scheme not in ("http", "https") or not u.hostname or "." not in u.hostname
+            or u.username is not None or not value.isprintable() or " " in value or "\\" in value):
+        raise ValueError("Provide one public HTTP or HTTPS link.")
+    return u
+
+
+def tiktok(value: str) -> str:
+    """Send an ID when possible. The Actor auto-routes profile and hashtag URLs even in videos."""
+    if re.fullmatch(r"[0-9]{15,20}", value.strip()):
+        return value.strip()
+    u = url_parts(value)
+    host = u.netloc.lower()
+    if host in {"vm.tiktok.com", "vt.tiktok.com"} and re.fullmatch(r"/[A-Za-z0-9_-]+/?", u.path):
+        return u._replace(netloc=host).geturl()
+    if host in {"www.tiktok.com", "m.tiktok.com", "tiktok.com"}:
+        if re.fullmatch(r"/t/[A-Za-z0-9_]+/?", u.path):
+            return u._replace(netloc=host).geturl()
+        match = re.fullmatch(r"/(?:(?:@[\w.]+|share)/)?(?:video|photo|v)/([0-9]{15,20})(?:\.html)?/?", unquote(u.path))
+        if match:
+            return match[1]
+    raise ValueError("Provide one TikTok video ID, video URL or short link.")
+
+
+def instagram(value: str) -> str:
+    code = r"[A-Za-z0-9_-]{9,14}"
+    if re.fullmatch(code, value.strip()):
+        return value.strip()
+    u = url_parts(value)
+    if re.fullmatch(r"(?:[a-z0-9-]+\.)?instagram\.com", u.netloc.lower()):
+        match = re.fullmatch(rf"/(?:[\w.]+/)?(?:reels?|p|tv)/({code})(?:/embed)?/?", u.path)
+        if match:
+            return match[1]
+    raise ValueError("Provide one Instagram Reel or post link, or its shortcode.")
+
+
+def recording(value: str) -> str:
+    u = url_parts(value)
+    host = u.hostname.lower().rstrip(".")
+    if host == "tiktok.com" or host.endswith(".tiktok.com"):
+        tiktok(value)
+    if host in {"youtu.be", "www.youtu.be", "youtube.com"} or host.endswith(".youtube.com"):
+        return "https://www.youtube.com/watch?v=" + video_id_of(value)
+    if host == "instagram.com" or host.endswith(".instagram.com"):
+        raise ValueError("Use get_instagram_transcript with one Reel or video post.")
+    return u.geturl()
+
+
+def episode(value: str) -> str:
+    u = url_parts(value)
+    if u.netloc.lower() in {"podcasts.apple.com", "itunes.apple.com"}:
+        ids = parse_qs(u.query, keep_blank_values=True).get("i", [])
+        if re.search(r"/id[0-9]+/?$", u.path) and (not ids or len(ids) == 1 and ids[0].isdigit()):
+            return u._replace(netloc=u.netloc.lower()).geturl()
+        raise ValueError("Provide a valid Apple Podcasts episode or show link.")
+    # Podcast hosts often use an opaque path without an .xml suffix.
+    return u.geturl()
+
+
 def minutes(arguments: dict, field: str) -> dict:
-    return {field: arguments["max_minutes"]} if arguments.get("max_minutes") else {}
+    if "max_minutes" not in arguments:
+        return {}
+    n = arguments["max_minutes"]
+    if type(n) is not int or n < 1:
+        raise ValueError("max_minutes must be a positive integer.")
+    return {field: n}
 
 
 def clock(seconds: float) -> str:
@@ -83,31 +155,54 @@ def clock(seconds: float) -> str:
     return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60:02d}:{s % 60:02d}"
 
 
-def page(title: str, byline: list, item: dict, timestamps: bool) -> str:
+def page(title: str, byline: list, item: dict, timestamps: bool, notices: list[str] | None = None) -> str:
     head = [f"# {title}", " · ".join(str(x) for x in byline if x), f"Language: {item.get('languageName') or item.get('language')}"]
+    head.extend(notices or [])
     body = ("\n".join(f"[{clock(s['start'])}] {s['text']}" for s in item["segments"])
             if timestamps and item.get("segments") else item["text"])
     return "\n".join(head) + "\n\n" + body
 
 
 def transcript(api: YouTubeTranscriptApi, video: str, languages: list[str] | None = None, timestamps: bool = False) -> str:
-    item = api.run([video], languages or ["en"], timestamps)[0]
+    if type(timestamps) is not bool:
+        raise ValueError("timestamps must be a boolean.")
+    if languages is not None and (not isinstance(languages, list) or not languages
+                                  or any(not isinstance(c, str) or not c.strip() for c in languages)):
+        raise ValueError("languages must be a list of caption language codes.")
+    items = api.run([video_id_of(video)], languages or ["en"], timestamps)
+    item = next(iter(items), {})
     if not item.get("text"):
-        raise RuntimeError(item.get("error") or "No transcript")
+        raise RuntimeError(item.get("error") or "No transcript returned. Check the run in Apify Console.")
     language = f"{item.get('languageName') or item.get('language')}{' (auto-generated)' if item.get('isAutoGenerated') else ''}"
     return page(item.get("title") or item.get("videoId"), [item.get("channel"), item.get("url")],
                 {**item, "languageName": language}, timestamps)
 
 
 def spoken(api: YouTubeTranscriptApi, name: str, arguments: dict) -> str:
-    _, _, actor, body, heading = SPEECH[name]
-    timestamps = bool(arguments.get("timestamps"))
+    _, properties, actor, body, heading = SPEECH[name]
+    if arguments.keys() - properties.keys():
+        raise ValueError("Unexpected tool argument.")
+    if any(type(arguments.get(key, False)) is not bool for key in ("timestamps", "speech_to_text")):
+        raise ValueError("timestamps and speech_to_text must be booleans.")
+    timestamps = arguments.get("timestamps", False)
     items = runs.call(api.token, actor, {**body(arguments), "includeTimestamps": timestamps, "markdown": False})
     item = next((i for i in items if i.get("text")), items[0] if items else {})
+    notices = []
+    if item.get("isComplete") is False or item.get("stoppedBecause"):
+        notices.append(f"Partial transcript. {item.get('stoppedBecause') or ''}".strip())
+    if status := item.get("billingStatus"):
+        event = f" for {item['unconfirmedEvent']}" if item.get("unconfirmedEvent") else ""
+        notices.append(f"Billing {status}{event}. Check the run charges before retrying.")
+    for key in ("billingWarning", "runWarning"):
+        if item.get(key):
+            notices.append(str(item[key]))
     if not item.get("text"):
-        raise RuntimeError(item.get("noTranscriptReason") or "No transcript")
+        reason = item.get("noTranscriptReason") or item.get("error") or "No transcript returned. Check Apify Console."
+        raise RuntimeError("\n".join([reason, *notices]))
+    if name == "get_instagram_transcript" and item.get("hook"):
+        notices.append(f"Hook: {item['hook']}")
     title, line = heading(item)
-    return page(title, [line, item.get("url") or item.get("episodeUrl")], item, timestamps)
+    return page(title, [line, item.get("url") or item.get("episodeUrl")], item, timestamps, notices)
 
 
 def answer(request: dict, api) -> dict | None:

@@ -1,12 +1,12 @@
 # youtube-transcript-cloud
 
-YouTube transcripts from Python, the command line or an AI agent that keep working on AWS, GCP,
-Azure, Vercel and other cloud servers, where YouTube blocks most direct requests (`RequestBlocked`,
-`IpBlocked`). The interface is compatible with
-[youtube-transcript-api](https://github.com/jdepoix/youtube-transcript-api)'s, so moving over is
-an import line. The transcripts are read by the
-[YouTube Transcript Scraper](https://apify.com/pikoulas/youtube-transcripts) on Apify, with your
-Apify API token. No proxy to buy or manage.
+Read YouTube captions from Python, your shell or an MCP client. Supply individual
+video IDs and links, or process up to 1,000 rows from existing Apify datasets.
+Python 3.9+ with no runtime dependencies.
+
+The [YouTube Transcript Scraper](https://apify.com/pikoulas/youtube-transcripts)
+runs on Apify using your account. Your computer or cloud server only contacts Apify.
+**Each new run costs money**, including runs that return no captions.
 
 <!-- mcp-name: io.github.Spyridon-Pikoulas/youtube-transcript-cloud -->
 
@@ -14,58 +14,118 @@ Apify API token. No proxy to buy or manage.
 
 ```bash
 pip install youtube-transcript-cloud
-# or from GitHub
-pip install git+https://github.com/Spyridon-Pikoulas/youtube-transcript-cloud
 ```
 
-No dependencies beyond the standard library, Python 3.9 and newer. Get a token at
-[apify.com](https://apify.com) (free sign-up), under **Settings → API & Integrations**, and set it
-as `APIFY_TOKEN`.
+Set `APIFY_TOKEN` to an [Apify API token](https://console.apify.com/settings/integrations).
+Keep the token private. For batches, your account needs access to the selected datasets.
+The Actor requests read access to them and writes results to a separate dataset.
 
-## Python
+## Process a YouTube dataset
+
+Replace the example with the previous scraper run's `defaultDatasetId`.
+Start **once** and save the returned run ID.
 
 ```python
 from youtube_transcript_cloud import YouTubeTranscriptApi
 
-ytt_api = YouTubeTranscriptApi()  # or YouTubeTranscriptApi(apify_token="...")
-transcript = ytt_api.fetch("dQw4w9WgXcQ", languages=["de", "en"])
+api = YouTubeTranscriptApi()
+run_id = api.start_dataset_run(
+    ["AbCdEfGhIjKlMnOpQ"],
+    max_rows=100,
+    languages=["en", "es"],
+    reuse_days=7,
+)
+print(run_id, flush=True)
+```
 
+Use the **run ID** to check progress or retrieve results later. Every call to
+`dataset_results` uses only GET requests, so you can repeat this step after a timeout
+or a lost connection without starting another paid run.
+
+```python
+batch = api.dataset_results(run_id, timeout=60)
+print(batch.status, batch.status_message)
+if not batch.done:
+    print("Still running. Check this run ID again later.")
+
+for video_id, row in batch.videos.items():
+    if row.get("text"):
+        print(video_id, row["language"], row["text"])
+
+for row in batch.errors:
+    print(row.get("videoId") or row.get("source"), row.get("error", "Missing caption text"))
+```
+
+- Supply 1–10 dataset IDs, each 17 letters or digits. `max_rows` is required and
+  counts **every row scanned across the datasets in order**, including skipped
+  rows and duplicates. Its range is 1–1,000. Repeated dataset IDs are read once.
+- Use video rows from [YouTube Scraper by Pikoulas](https://apify.com/pikoulas/youtube)
+  or [YouTube Scraper by Streamers](https://apify.com/streamers/youtube-scraper).
+  Each row needs a YouTube video link in `url` or `videoUrl`, or an 11-character
+  `videoId`. The Actor skips ambiguous identifiers, comments, playlists and channels.
+  It processes each distinct video once per run.
+- These batches request captions and timestamps only. The Actor may return a video's
+  own language when none of the preferred languages exists. `reuse_days` defaults to
+  zero. Choose 1–30 days to cache matching results in your Apify account for future
+  runs. Rows marked `cached` have no transcript fee.
+- `timeout` controls how long to wait for the run, in seconds. The default is
+  1,800. Use zero for a snapshot. Reading the output takes additional time.
+  The run continues when you stop waiting.
+- `batch.done` includes failed, aborted and timed-out runs. Check `batch.status`
+  for `SUCCEEDED` and inspect the message and errors even then. `batch.items` holds
+  all output rows so far, including import errors. `batch.videos` maps each returned
+  video ID to its raw row, with `segments` for timestamped captions.
+  Compare expected IDs against that mapping to find missing results. Skipped input
+  rows and videos left unread at a cutoff may have no output row.
+- Each snapshot includes earlier results. Update your records by video ID to avoid
+  duplicates. If the **start** request fails before you get an ID, check Apify
+  Console for an existing run before trying again.
+
+## Individual videos
+
+```python
+from youtube_transcript_cloud import YouTubeTranscriptApi
+
+api = YouTubeTranscriptApi()
+transcript = api.fetch("dQw4w9WgXcQ", languages=["de", "en"])
 for snippet in transcript:
     print(snippet.start, snippet.text)
 
-transcript.language_code, transcript.is_generated
-transcript.to_raw_data()  # [{"text": "...", "start": 0.0, "duration": 1.54}, ...]
+# One run for a list of IDs or video URLs
+results = api.fetch_all(["dQw4w9WgXcQ", "https://youtu.be/jNQXAC9IVRw"])
+for video_id, result in results.items():
+    if isinstance(result, Exception):
+        print(video_id, result)
+    else:
+        print(video_id, result.to_raw_data())
 ```
 
-Moving from youtube-transcript-api:
+`fetch`, `fetch_all`, `list` and `run` each start a synchronous run. Use the
+dataset workflow for jobs that may outlast the five-minute synchronous endpoint.
+`api.run(videos)` returns the raw rows, including titles, channels, publication dates
+and available languages. Watch links with playlist parameters select just the video.
 
-```python
-# from youtube_transcript_api import YouTubeTranscriptApi
-from youtube_transcript_cloud import YouTubeTranscriptApi
-```
+### Moving from youtube-transcript-api
 
-Many videos in one call, read in a single run:
+Use `from youtube_transcript_cloud import YouTubeTranscriptApi` for the
+common [youtube-transcript-api](https://github.com/jdepoix/youtube-transcript-api)
+workflows. The constructor accepts `apify_token` or uses the environment.
 
-```python
-results = ytt_api.fetch_all(["dQw4w9WgXcQ", "https://youtu.be/jNQXAC9IVRw"])
-# {video_id: FetchedTranscript, or the error it raised}
-```
-
-The caption tracks a video has:
-
-```python
-for t in ytt_api.list("dQw4w9WgXcQ"):
-    print(t.language_code, t.language, t.is_generated)
-```
-
-`find_transcript`, `find_manually_created_transcript` and `find_generated_transcript` work as you
-know them. Formatters too: `JSONFormatter`, `PrettyPrintFormatter`, `TextFormatter`, `SRTFormatter`
-and `WebVTTFormatter` from `youtube_transcript_cloud.formatters`. The errors have the same names:
-`NoTranscriptFound`, `TranscriptsDisabled`, `VideoUnavailable`, `RequestBlocked`, all subclasses of
-`CouldNotRetrieveTranscript`. `ApifyError` means Apify refused the call (a wrong token, no credit).
-
-`ytt_api.run(videos)` gives the Actor's own items: title, channel, publish date, views, duration,
-language and text with each video.
+- `fetch` accepts regional variants such as `en-GB` for `en`. If the Actor delivers
+  a fallback in a different language, that caption can be billed even though
+  `fetch` raises `NoTranscriptFound`. Use `run` to keep the fallback.
+- `api.list(video_id)` reads one English-first transcript and can incur a caption
+  charge. Its matching track's `fetch()` reuses that result. Fetching another track
+  starts another run. Use `find_transcript`, `find_manually_created_transcript` or
+  `find_generated_transcript` on the returned list. The Actor prefers a manual track
+  when both types exist in a requested language.
+- `FetchedTranscript` exposes `language_code`, `is_generated` and `to_raw_data()`.
+  The `formatters` module provides `JSONFormatter`, `PrettyPrintFormatter`,
+  `TextFormatter`, `SRTFormatter` and `WebVTTFormatter`.
+- `CouldNotRetrieveTranscript` covers missing rows, `NoTranscriptFound`,
+  `TranscriptsDisabled`, `VideoUnavailable` and `RequestBlocked`. `ApifyError`
+  covers run or API failures. `translate()` raises `NotTranslatable`.
+  `preserve_formatting` has no effect. There are no proxy or cookie options.
 
 ## Command line
 
@@ -74,27 +134,13 @@ youtube-transcript-cloud dQw4w9WgXcQ https://youtu.be/jNQXAC9IVRw --languages de
 youtube-transcript-cloud --list-transcripts dQw4w9WgXcQ
 ```
 
-Formats: `pretty` (default), `json`, `text`, `srt`, `webvtt`.
+Choose `pretty` (default), `json`, `text`, `srt` or `webvtt`. Missing results
+go to standard error and set a nonzero exit code.
 
-## AI agents (MCP)
+## MCP for AI agents
 
-`youtube-transcript-cloud mcp` is an MCP server on stdio. Its tools, each run on Apify with your
-token and each optionally with timestamps:
-
-- `get_youtube_transcript`: a YouTube video URL or ID, preferred languages.
-- `get_tiktok_transcript`: a TikTok video URL; its captions, or speech-to-text when it has none
-  and `speech_to_text` is on ([TikTok Transcript Scraper](https://apify.com/pikoulas/tiktok-transcripts)).
-- `get_instagram_transcript`: a Reel or video post URL, by speech-to-text, with its hook
-  ([Instagram Transcript](https://apify.com/pikoulas/instagram-transcripts)).
-- `transcribe_video`: the page of a video or audio on Loom, TED, SoundCloud, Vimeo, X and about
-  1,000 other sites, or a media file URL, by speech-to-text
-  ([Video Transcriber](https://apify.com/pikoulas/video-transcriber)).
-- `get_podcast_transcript`: an Apple Podcasts episode or show URL (a show gives its newest
-  episode); the publisher's transcript where the feed has one, else speech-to-text
-  ([Podcast Transcripts](https://apify.com/pikoulas/podcast-transcripts)).
-
-`transcribe_video` and `get_podcast_transcript` take `max_minutes` to transcribe, and pay for, only
-the start. For Claude Desktop, Cursor and other MCP clients:
+Run `youtube-transcript-cloud mcp` over stdio. Each tool starts a paid Apify run
+for one recording. All accept `timestamps`. Use the Python API for dataset imports.
 
 ```json
 {
@@ -108,25 +154,50 @@ the start. For Claude Desktop, Cursor and other MCP clients:
 }
 ```
 
-## What it costs
+| Tool | Input |
+| --- | --- |
+| `get_youtube_transcript` | One YouTube video ID or link, optionally `languages` in preference order |
+| [`get_tiktok_transcript`](https://apify.com/pikoulas/tiktok-transcripts) | One numeric video ID, video URL or short link. Set `speech_to_text` to true for Whisper fallback if captions are absent. |
+| [`get_instagram_transcript`](https://apify.com/pikoulas/instagram-transcripts) | A Reel or video post link, or its 9–14 character shortcode. Includes the first spoken line if it starts in the first three seconds. |
+| [`transcribe_video`](https://apify.com/pikoulas/video-transcriber) | One recorded media URL or supported page such as Loom, TED or SoundCloud. Live streams, X and Vimeo pages are unsupported. |
+| [`get_podcast_transcript`](https://apify.com/pikoulas/podcast-transcripts) | Apple Podcasts episode or show link, RSS feed or audio file. A show or feed selects one recent episode. Uses a timed publisher transcript when available, otherwise Whisper. |
 
-The Actor charges $0.001 per transcript ($1 per 1,000) to your Apify account. Videos without
-captions and failed reads are free. When YouTube blocks a run, it switches to Apify's residential
-proxy and its traffic is charged too, about $0.0002 a transcript. Apify's free plan includes
-monthly credit that covers a few thousand transcripts.
+Profile, hashtag and playlist links are outside the single-video tools' scope.
+Generic media pages are limited to one recording. For video transcription and podcasts,
+`max_minutes` limits the preview to a positive whole number of minutes.
+Podcast feeds can use extensionless URLs such as `https://feeds.simplecast.com/abcdef12`.
 
-The other tools' Actors charge their own prices, on each Actor's page: speech-to-text (Whisper base)
-is $0.003 a minute, and a TikTok transcript from its captions $0.001.
+The tools label partial transcripts and show the reported stop reason and billing
+warnings above the available text. If a speech tool loses its connection after receiving
+a run ID, open the Apify Console link in the error to recover the result. Repeating a
+tool call can incur another charge.
 
-## Differences from youtube-transcript-api
+## What you pay
 
-- Video URLs (watch, youtu.be, Shorts, embed, live) work wherever a video ID does.
-- A language matches its regional variants: `en` finds `en-GB`.
-- `translate()` raises `NotTranslatable`: translated captions aren't offered.
-- `list()` reads one transcript to see the tracks, so it costs one; `fetch()` on that track then
-  costs nothing more.
-- There are no proxy or cookie options: the requests go out from Apify.
-- `preserve_formatting` is accepted and has no effect.
+One YouTube run that delivers 80 new captions from 100 scanned rows costs
+**$0.08005** at default memory before residential traffic. Three billed proxy units
+add $0.0036, for **$0.08365**. There is no separate dataset import fee.
+The row cap bounds the scan. Proxy use can still vary.
+
+| Actor | Default run start | Delivered result |
+| --- | ---: | --- |
+| YouTube | $0.00005 at 256 MB | $0.001 per new caption transcript |
+| TikTok | $0.0005 at 256 MB, $0.002 at 4 GB with speech fallback enabled | $0.001 per caption transcript or $0.003 per started Whisper minute |
+| Instagram | $0.002 at 4 GB | $0.003 per started Whisper minute |
+| Video Transcriber | $0.004 at 8 GB | $0.003 per started Whisper minute |
+| Podcast Transcripts | $0.0004 at 8 GB before the scheduled change below | $0.003 per started Whisper minute. Publisher transcripts have no separate fee before the change. |
+
+Podcast pricing is scheduled to change on **24 December 2026 at 21:35:40.911 UTC**.
+From then, the default 8 GB start is $0.004 and each timed publisher transcript
+costs $0.005 flat, even for a short preview. The Whisper base rate stays the same.
+
+YouTube starts cost $0.00005 per GB. The other tools cost $0.0005 per GB,
+except Podcast Transcripts at $0.00005 per GB until the change. One unit minimum.
+Whisper uses the base model and rounds up each recording separately.
+Residential traffic, when used, costs $0.0012 per billed 100 KB unit.
+Video Transcriber requests at least five units when it uses residential proxy.
+Missing captions and failed reads can still incur startup and proxy charges.
+Check each linked Actor for current rates and source restrictions.
 
 This project is not affiliated with youtube-transcript-api, YouTube, TikTok, Instagram or Apple.
 

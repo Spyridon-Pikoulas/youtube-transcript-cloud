@@ -1,4 +1,4 @@
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 from .api import (  # noqa: E402
     ApifyError,
@@ -15,6 +15,8 @@ from .api import (  # noqa: E402
     YouTubeTranscriptApi,
 )
 
-__all__ = ["ApifyError", "CouldNotRetrieveTranscript", "FetchedTranscript", "FetchedTranscriptSnippet",
+from .runs import DatasetResults
+
+__all__ = ["ApifyError", "CouldNotRetrieveTranscript", "DatasetResults", "FetchedTranscript", "FetchedTranscriptSnippet",
            "NotTranslatable", "NoTranscriptFound", "RequestBlocked", "Transcript", "TranscriptList",
            "TranscriptsDisabled", "VideoUnavailable", "YouTubeTranscriptApi"]

@@ -27,3 +27,24 @@ def test_a_run_that_does_not_succeed_raises_its_message(monkeypatch):
     answering(monkeypatch, {"id": "r", "status": "FAILED", "statusMessage": "Not a reel URL"})
     with pytest.raises(ApifyError, match="FAILED: Not a reel URL"):
         runs.call("t", "a~b", {})
+
+
+@pytest.mark.parametrize("phase", ["poll", "dataset"])
+@pytest.mark.parametrize("failure", [TimeoutError(), ApifyError("transport failed"), {"data": None}])
+def test_get_failure_keeps_the_paid_run_link(monkeypatch, phase, failure):
+    calls = []
+    run_id = "abc123def456ghi78"
+
+    def request(token, path, body=None):
+        calls.append((path, body))
+        if body is not None:
+            return {"data": {"id": run_id, "status": "RUNNING" if phase == "poll" else "SUCCEEDED",
+                             "defaultDatasetId": "AbCdEfGhIjKlMnOpQ"}}
+        if isinstance(failure, Exception):
+            raise failure
+        return failure
+
+    monkeypatch.setattr(runs, "request", request)
+    with pytest.raises(ApifyError, match=f"https://console.apify.com/actors/runs/{run_id}"):
+        runs.call("t", "a~b", {})
+    assert [body for _, body in calls] == [{}, None]

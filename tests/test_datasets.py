@@ -1,0 +1,168 @@
+import io
+import json
+import urllib.request
+
+import pytest
+
+from youtube_transcript_cloud import ApifyError, CouldNotRetrieveTranscript, YouTubeTranscriptApi
+
+DATASET = "AbCdEfGhIjKlMnOpQ"
+OTHER = "0123456789ABCDEFG"
+RUN = "abc123def456ghi78"
+ID = "dQw4w9WgXcQ"
+GOOD = {"videoId": ID, "language": "es", "text": "hola", "segments": [{"start": 0, "duration": 1, "text": "hola"}]}
+NO_CAPTIONS = {"videoId": "abcdefghijk", "error": "This video has no captions."}
+IMPORT_ERROR = {"source": "Dataset 2", "error": "Dataset 2: could not finish reading the dataset."}
+
+
+def reply(status, message=""):
+    return {"data": {"id": RUN, "status": status, "statusMessage": message, "defaultDatasetId": OTHER}}
+
+
+@pytest.fixture
+def transport(monkeypatch):
+    answers, calls = [], []
+
+    def open_url(request, timeout):
+        assert request.get_header("Authorization") == "Bearer token"
+        assert request.full_url.startswith("https://api.apify.com/v2/")
+        calls.append((request.get_method(), request.full_url.split("/v2/")[1], json.loads(request.data) if request.data else None))
+        value = answers.pop(0)
+        if isinstance(value, Exception):
+            raise value
+        return io.BytesIO(json.dumps(value).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", open_url)
+    return YouTubeTranscriptApi("token"), answers, calls
+
+
+def test_one_post_then_resume_with_read_requests_and_partial_rows(transport):
+    api, answers, calls = transport
+    answers.extend([reply("READY"), reply("RUNNING"), [IMPORT_ERROR], reply("RUNNING"),
+                    reply("SUCCEEDED", "1 transcript, 1 video without captions"), [IMPORT_ERROR, NO_CAPTIONS, GOOD]])
+    run_id = api.start_dataset_run([DATASET, DATASET, OTHER], max_rows=1000, languages=["es", "en"], reuse_days=7)
+    assert run_id == RUN
+    assert calls == [("POST", "acts/pikoulas~youtube-transcripts/runs", {
+        "datasetIds": [DATASET, OTHER], "maxDatasetRows": 1000, "languages": ["es", "en"],
+        "includeTimestamps": True, "speechToText": False, "reuseDays": 7,
+    })]
+    early = api.dataset_results(run_id, timeout=0)
+    assert calls[1] == ("GET", f"actor-runs/{RUN}?waitForFinish=0", None)
+    assert not early.done and early.items == early.errors == [IMPORT_ERROR]
+    final = api.dataset_results(run_id)
+    assert final.done and final.status == "SUCCEEDED" and final.status_message.startswith("1 transcript")
+    assert final.run_id == run_id and final.errors == [IMPORT_ERROR, NO_CAPTIONS]
+    assert final.videos == {ID: GOOD, NO_CAPTIONS["videoId"]: NO_CAPTIONS}
+    assert all(c[0] == "GET" for c in calls[1:]) and not answers
+
+
+def test_import_errors_beyond_1000_rows_are_preserved(transport):
+    api, answers, calls = transport
+    answers.append(reply("SUCCEEDED"))
+    answers.extend([[GOOD] * 100 for _ in range(10)])
+    answers.append([IMPORT_ERROR])
+    results = api.dataset_results(RUN)
+    assert len(results.items) == 1001 and results.errors == [IMPORT_ERROR]
+    assert calls[-1] == ("GET", f"datasets/{OTHER}/items?offset=1000&limit=100", None)
+
+
+@pytest.mark.parametrize("status", ["TIMED-OUT", "FAILED", "ABORTED"])
+def test_failed_runs_keep_partial_output_and_status(transport, status):
+    api, answers, calls = transport
+    answers.extend([reply(status, "stopped early"), [GOOD]])
+    snapshot = api.dataset_results(RUN)
+    assert snapshot.done and snapshot.status == status and snapshot.status_message == "stopped early"
+    assert snapshot.items == [GOOD] and all(c[0] == "GET" for c in calls)
+
+
+def test_no_results_and_unreadable_response_can_be_checked_again(transport):
+    api, answers, calls = transport
+    answers.extend([reply("RUNNING"), [], reply("SUCCEEDED"), TimeoutError(), reply("SUCCEEDED"), [GOOD]])
+    assert api.dataset_results(RUN, timeout=0).items == []
+    with pytest.raises(ApifyError, match=RUN):
+        api.dataset_results(RUN)
+    assert api.dataset_results(RUN).items == [GOOD]
+    assert all(c[0] == "GET" for c in calls)
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), {"data": {}}, None])
+def test_uncertain_start_never_resubmits(transport, error):
+    api, answers, calls = transport
+    answers.append(error)
+    with pytest.raises(ApifyError, match="Apify Console"):
+        api.start_dataset_run([DATASET], max_rows=1)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("datasets", [
+    [], ["bad"], ["_" * 17], ["a" * 16], ["a" * 18], [123], [None], [DATASET] * 11,
+    [f"https://api.apify.com/v2/datasets/{DATASET}"],
+])
+def test_invalid_dataset_selection(transport, datasets):
+    api, _, calls = transport
+    with pytest.raises(ValueError):
+        api.start_dataset_run(datasets, max_rows=20)
+    assert not calls
+
+
+@pytest.mark.parametrize("limit", [0, -1, 1001, True, 2.5, None, "20"])
+def test_explicit_total_limit(transport, limit):
+    api, _, calls = transport
+    with pytest.raises(TypeError):
+        api.start_dataset_run([DATASET])
+    with pytest.raises(ValueError):
+        api.start_dataset_run([DATASET], max_rows=limit)
+    assert not calls
+
+
+@pytest.mark.parametrize("run_id", ["", "abc", RUN + "/input", RUN + "?token=x", [RUN], 123, "a" * 16 + "_"])
+def test_only_run_ids_can_be_used_to_resume(transport, run_id):
+    api, _, calls = transport
+    with pytest.raises(ValueError):
+        api.dataset_results(run_id)
+    assert not calls
+
+
+def test_missing_single_video_gives_actionable_exception(transport):
+    api, answers, _ = transport
+    answers.extend([[], [], [{"videoId": ID, "language": "en"}]])
+    with pytest.raises(CouldNotRetrieveTranscript, match=ID):
+        api.list(ID)
+    assert isinstance(api.fetch_all([ID])[ID], CouldNotRetrieveTranscript)
+    with pytest.raises(CouldNotRetrieveTranscript, match="timestamped"):
+        api.fetch(ID)
+
+
+def test_run_response_cannot_redirect_reads_to_another_run(transport):
+    api, answers, calls = transport
+    response = reply("SUCCEEDED")
+    response["data"]["id"] = OTHER
+    answers.append(response)
+    with pytest.raises(ApifyError, match=RUN):
+        api.dataset_results(RUN)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("options", [{"reuse_days": -1}, {"reuse_days": 31}, {"reuse_days": True},
+                                     {"languages": []}, {"languages": [""]}, {"languages": [123]}])
+def test_invalid_options_never_start_work(transport, options):
+    api, _, calls = transport
+    with pytest.raises(ValueError):
+        api.start_dataset_run([DATASET], max_rows=10, **options)
+    assert not calls
+
+
+@pytest.mark.parametrize("data", [None, [], {}, {"id": RUN, "status": None}])
+def test_malformed_poll_results_explain_how_to_resume(transport, data):
+    api, answers, calls = transport
+    answers.append({"data": data})
+    with pytest.raises(ApifyError, match=f"dataset_results\\('{RUN}'\\)"):
+        api.dataset_results(RUN)
+    assert len(calls) == 1 and calls[0][0] == "GET"
+
+
+def test_one_second_deadline_uses_a_nonzero_wait(transport):
+    api, answers, calls = transport
+    answers.extend([reply("SUCCEEDED"), [GOOD]])
+    assert api.dataset_results(RUN, timeout=1).items == [GOOD]
+    assert calls[0] == ("GET", f"actor-runs/{RUN}?waitForFinish=1", None)

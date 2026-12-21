@@ -1,5 +1,4 @@
-"""The client: each call is one run of the YouTube Transcript Scraper Actor on Apify, through its
-run-sync-get-dataset-items endpoint, which returns the run's items when the run ends (up to 300 s)."""
+"""YouTube caption requests and resumable Apify dataset runs."""
 
 from __future__ import annotations
 
@@ -9,19 +8,18 @@ import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from http.client import HTTPException
+from itertools import islice
 from typing import Iterable, Iterator
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__
+from . import __version__, runs
+from .runs import ApifyError
 
 ACTOR = "pikoulas~youtube-transcripts"
 ENDPOINT = "https://api.apify.com/v2/acts/{}/run-sync-get-dataset-items"
-ID = re.compile(r"[\w-]{11}")
+ID = re.compile(r"[A-Za-z0-9_-]{11}")
 NO_CAPTIONS = "This video has no captions"  # the start of the Actor's error for a video without any
-
-
-class ApifyError(Exception):
-    """Apify refused the call: a wrong token, no credit left, or the run failing as a whole."""
 
 
 class CouldNotRetrieveTranscript(Exception):
@@ -138,17 +136,19 @@ def video_id_of(value: str) -> str:
     if ID.fullmatch(value):
         return value
     u = urlparse(value if "://" in value else f"https://{value}")
-    if u.netloc.endswith("youtu.be"):
-        cand = u.path.strip("/").split("/")[0]
-    elif v := parse_qs(u.query).get("v"):
-        cand = v[0]
-    elif m := re.match(r"/(?:shorts|embed|live|v)/([\w-]{11})", u.path):
-        cand = m[1]
-    else:
-        cand = ""
-    if not ID.fullmatch(cand):
-        raise ValueError(f"{value!r} is not a YouTube video ID or URL")
-    return cand
+    host = u.netloc.lower()
+    path = u.path.removesuffix("/")
+    if u.scheme in ("http", "https"):
+        if host in {"youtu.be", "www.youtu.be"} and ID.fullmatch(path[1:]):
+            return path[1:]
+        if host in {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
+                    "youtube-nocookie.com", "www.youtube-nocookie.com"}:
+            ids = parse_qs(u.query, keep_blank_values=True).get("v", [])
+            if path == "/watch" and len(ids) == 1 and ID.fullmatch(ids[0]):
+                return ids[0]
+            if re.fullmatch(r"/(?:shorts|embed|live|v)/[A-Za-z0-9_-]{11}", path):
+                return path.rsplit("/", 1)[1]
+    raise ValueError(f"{value!r} is not a YouTube video ID or URL")
 
 
 def base(code: str) -> str:
@@ -156,8 +156,7 @@ def base(code: str) -> str:
 
 
 class YouTubeTranscriptApi:
-    """Compatible with youtube-transcript-api's `YouTubeTranscriptApi`, the transcripts read on Apify
-    rather than from this machine's IP. The token is the argument or `APIFY_TOKEN`."""
+    """Read captions on Apify with an explicit token or APIFY_TOKEN."""
 
     def __init__(self, apify_token: str | None = None, timeout: float = 300, actor: str = ACTOR):
         self.token = apify_token or os.environ.get("APIFY_TOKEN")
@@ -166,9 +165,31 @@ class YouTubeTranscriptApi:
                              "(https://console.apify.com/settings/integrations)")
         self.timeout, self.actor = timeout, actor
 
+    def start_dataset_run(self, dataset_ids: Iterable[str], *, max_rows: int,
+                          languages: Iterable[str] = ("en",), reuse_days: int = 0) -> str:
+        """Start one caption-only run. Save its ID to read the output with dataset_results."""
+        if type(max_rows) is not int or not 1 <= max_rows <= 1000:
+            raise ValueError("max_rows must be an integer from 1 to 1000.")
+        if type(reuse_days) is not int or not 0 <= reuse_days <= 30:
+            raise ValueError("reuse_days must be an integer from 0 to 30.")
+        datasets = list(islice(dataset_ids, 11)) if not isinstance(dataset_ids, str) else [dataset_ids]
+        if not 1 <= len(datasets) <= 10 or any(
+                not isinstance(d, str) or not runs.RESOURCE_ID.fullmatch(d) for d in datasets):
+            raise ValueError("Provide 1 to 10 Apify dataset IDs of 17 letters or digits each.")
+        codes = [languages] if isinstance(languages, str) else list(languages)
+        if not codes or any(not isinstance(code, str) or not code.strip() for code in codes):
+            raise ValueError("Provide at least one caption language code.")
+        return runs.start(self.token, self.actor, {
+            "datasetIds": list(dict.fromkeys(datasets)), "maxDatasetRows": max_rows, "languages": codes,
+            "includeTimestamps": True, "speechToText": False, "reuseDays": reuse_days,
+        })
+
+    def dataset_results(self, run_id: str, *, timeout: float = 1800) -> runs.DatasetResults:
+        """Read an existing run. Use timeout=0 for a snapshot without waiting for completion."""
+        return runs.results(self.token, run_id, timeout)
+
     def run(self, videos: Iterable[str], languages: Iterable[str] = ("en",), timestamps: bool = True) -> list[dict]:
-        """The Actor's own items, one per video: title, channel, views, language, text and, with
-        timestamps, segments; or an `error`."""
+        """Return the raw video and error rows the Actor delivered before it stopped."""
         body = {"videos": [f"https://www.youtube.com/watch?v={video_id_of(v)}" for v in videos],
                 "languages": list(languages), "includeTimestamps": timestamps}
         request = urllib.request.Request(
@@ -184,6 +205,8 @@ class YouTubeTranscriptApi:
             except (ValueError, KeyError, TypeError):
                 message = e.reason
             raise ApifyError(f"Apify answered {e.code}: {message}") from None
+        except (OSError, HTTPException, ValueError):
+            raise ApifyError("No usable response. Check Apify Console before starting another paid run.") from None
 
     def fetch_all(self, video_ids: Iterable[str], languages: Iterable[str] = ("en",)) -> dict:
         """Each video's `FetchedTranscript`, or the `CouldNotRetrieveTranscript` it raised, by video ID,
@@ -210,7 +233,7 @@ class YouTubeTranscriptApi:
         """The video's caption tracks. Reading them reads (and charges) one English-first transcript,
         which the matching track returns from `fetch()` without a second run."""
         vid = video_id_of(video_id)
-        item = self.run([vid], ["en"])[0]
+        item = next(iter(self.run([vid], ["en"])), None)
         failed(vid, item)
         fetched = None
         try:
@@ -242,6 +265,8 @@ def failed(vid: str, item: dict | None) -> None:
 
 def transcript_of(vid: str, item: dict | None, languages: list[str]) -> FetchedTranscript:
     failed(vid, item)
+    if not item.get("segments"):
+        raise CouldNotRetrieveTranscript(vid, "the run returned no timestamped captions")
     code = item.get("language") or ""
     if base(code) not in {base(c) for c in languages}:
         raise NoTranscriptFound(vid, languages, item.get("availableLanguages") or [])
