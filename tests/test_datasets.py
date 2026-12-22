@@ -166,3 +166,66 @@ def test_one_second_deadline_uses_a_nonzero_wait(transport):
     answers.extend([reply("SUCCEEDED"), [GOOD]])
     assert api.dataset_results(RUN, timeout=1).items == [GOOD]
     assert calls[0] == ("GET", f"actor-runs/{RUN}?waitForFinish=1", None)
+
+
+def test_later_batch_limits_one_paid_start_and_reads_partial_output_from_the_beginning(transport):
+    api, answers, calls = transport
+    answers.extend([reply("READY"), reply("RUNNING"), [], reply("SUCCEEDED", "Stopped at the spending limit."), [GOOD]])
+    run_id = api.start_dataset_run([DATASET], max_rows=100, dataset_offset=100, max_total_charge_usd=0.12,
+                                   languages=["en", "es"], reuse_days=7)
+    assert calls == [("POST", "acts/pikoulas~youtube-transcripts/runs?maxTotalChargeUsd=0.12", {
+        "datasetIds": [DATASET], "maxDatasetRows": 100, "datasetOffset": 100, "languages": ["en", "es"],
+        "includeTimestamps": True, "speechToText": False, "reuseDays": 7,
+    })]
+    assert not api.dataset_results(run_id, timeout=0).done
+    final = api.dataset_results(run_id)
+    assert final.done and "spending limit" in final.status_message and final.items == [GOOD]
+    assert all(method == "GET" and "maxTotalChargeUsd" not in path for method, path, _ in calls[1:])
+    assert calls[-1] == ("GET", f"datasets/{OTHER}/items?offset=0&limit=100", None)
+    assert not answers
+
+
+@pytest.mark.parametrize("price,encoded", [(1, "1"), (0.00005, "0.00005"), (0.08365, "0.08365")])
+def test_charge_limit_alone_preserves_the_multi_dataset_default(transport, price, encoded):
+    api, answers, calls = transport
+    answers.append(reply("READY"))
+    api.start_dataset_run([DATASET, OTHER], max_rows=20, max_total_charge_usd=price)
+    (method, path, body), = calls
+    assert method == "POST" and path.endswith("/runs?maxTotalChargeUsd=" + encoded)
+    assert body["datasetIds"] == [DATASET, OTHER] and "datasetOffset" not in body
+    assert "maxTotalChargeUsd" not in body
+
+
+def test_offset_zero_is_explicit_and_does_not_change_default_spending(transport):
+    api, answers, calls = transport
+    answers.append(reply("READY"))
+    api.start_dataset_run(DATASET, max_rows=1, dataset_offset=0)
+    (_, path, body), = calls
+    assert path.endswith("/runs") and body["datasetOffset"] == 0
+
+
+@pytest.mark.parametrize("options", [
+    *({"dataset_offset": bad} for bad in (-1, False, 2.5, "1")),
+    *({"max_total_charge_usd": bad} for bad in (0, -0.5, True, "1", float("nan"), float("inf"), 10 ** 400)),
+])
+def test_invalid_batch_controls_rejected_before_start(transport, options):
+    api, _, calls = transport
+    with pytest.raises(ValueError):
+        api.start_dataset_run([DATASET], max_rows=100, **options)
+    assert not calls
+
+
+@pytest.mark.parametrize("datasets", [[DATASET, OTHER], [DATASET, DATASET]])
+def test_offset_requires_one_id_even_when_zero(transport, datasets):
+    api, _, calls = transport
+    with pytest.raises(ValueError):
+        api.start_dataset_run(iter(datasets), max_rows=100, dataset_offset=0)
+    assert not calls
+
+
+def test_capped_start_timeout_never_retries_without_the_limit(transport):
+    api, answers, calls = transport
+    answers.append(TimeoutError())
+    with pytest.raises(ApifyError, match="Apify Console"):
+        api.start_dataset_run([DATASET], max_rows=100, dataset_offset=200, max_total_charge_usd=0.12)
+    assert len(calls) == 1 and calls[0][1].endswith("?maxTotalChargeUsd=0.12")

@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from decimal import Decimal
 from http.client import HTTPException
 
 from . import __version__
@@ -67,8 +69,13 @@ def request(token: str, path: str, body: dict | None = None):
         raise ApifyError(f"Could not read the Apify response ({type(e).__name__}).{advice}") from None
 
 
-def start(token: str, actor: str, body: dict) -> str:
-    response = request(token, f"/acts/{actor}/runs", body)
+def start(token: str, actor: str, body: dict, *, max_total_charge_usd: float | None = None) -> str:
+    path = f"/acts/{actor}/runs"
+    if max_total_charge_usd is not None:
+        if type(max_total_charge_usd) not in (int, float) or not 0 < max_total_charge_usd <= sys.float_info.max:
+            raise ValueError("max_total_charge_usd must be a positive finite number.")
+        path += f"?maxTotalChargeUsd={Decimal(str(max_total_charge_usd)):f}"
+    response = request(token, path, body)
     data = response.get("data") if isinstance(response, dict) else None
     run_id = data.get("id") if isinstance(data, dict) else None
     if not isinstance(run_id, str) or not RESOURCE_ID.fullmatch(run_id):

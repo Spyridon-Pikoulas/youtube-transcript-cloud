@@ -166,8 +166,13 @@ class YouTubeTranscriptApi:
         self.timeout, self.actor = timeout, actor
 
     def start_dataset_run(self, dataset_ids: Iterable[str], *, max_rows: int,
-                          languages: Iterable[str] = ("en",), reuse_days: int = 0) -> str:
-        """Start one caption-only run. Save its ID to read the output with dataset_results."""
+                          languages: Iterable[str] = ("en",), reuse_days: int = 0,
+                          dataset_offset: int | None = None, max_total_charge_usd: float | None = None) -> str:
+        """Start one caption-only run and save its ID for dataset_results.
+
+        dataset_offset skips source rows in one dataset. max_total_charge_usd caps this run's total
+        charge on Apify, including startup and proxy use. A limit can leave results incomplete.
+        """
         if type(max_rows) is not int or not 1 <= max_rows <= 1000:
             raise ValueError("max_rows must be an integer from 1 to 1000.")
         if type(reuse_days) is not int or not 0 <= reuse_days <= 30:
@@ -179,10 +184,17 @@ class YouTubeTranscriptApi:
         codes = [languages] if isinstance(languages, str) else list(languages)
         if not codes or any(not isinstance(code, str) or not code.strip() for code in codes):
             raise ValueError("Provide at least one caption language code.")
-        return runs.start(self.token, self.actor, {
+        body = {
             "datasetIds": list(dict.fromkeys(datasets)), "maxDatasetRows": max_rows, "languages": codes,
             "includeTimestamps": True, "speechToText": False, "reuseDays": reuse_days,
-        })
+        }
+        if dataset_offset is not None:
+            if type(dataset_offset) is not int or dataset_offset < 0:
+                raise ValueError("dataset_offset must be a nonnegative integer.")
+            if len(datasets) != 1:
+                raise ValueError("Provide exactly one dataset ID with dataset_offset.")
+            body["datasetOffset"] = dataset_offset
+        return runs.start(self.token, self.actor, body, max_total_charge_usd=max_total_charge_usd)
 
     def dataset_results(self, run_id: str, *, timeout: float = 1800) -> runs.DatasetResults:
         """Read an existing run. Use timeout=0 for a snapshot without waiting for completion."""

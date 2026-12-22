@@ -1,7 +1,8 @@
 # youtube-transcript-cloud
 
 Read YouTube captions from Python, your shell or an MCP client. Supply individual
-video IDs and links, or process up to 1,000 rows from existing Apify datasets.
+video IDs and links, or process existing Apify datasets in batches of up to
+1,000 rows with an optional spending limit per batch.
 Python 3.9+ with no runtime dependencies.
 
 The [YouTube Transcript Scraper](https://apify.com/pikoulas/youtube-transcripts)
@@ -22,7 +23,8 @@ The Actor requests read access to them and writes results to a separate dataset.
 
 ## Process a YouTube dataset
 
-Replace the example with the previous scraper run's `defaultDatasetId`.
+Replace the example ID with a completed scraper run's `defaultDatasetId`.
+This first batch scans up to 100 source rows with a **$0.12 run limit**.
 Start **once** and save the returned run ID.
 
 ```python
@@ -32,6 +34,7 @@ api = YouTubeTranscriptApi()
 run_id = api.start_dataset_run(
     ["AbCdEfGhIjKlMnOpQ"],
     max_rows=100,
+    max_total_charge_usd=0.12,
     languages=["en", "es"],
     reuse_days=7,
 )
@@ -80,6 +83,38 @@ for row in batch.errors:
 - Each snapshot includes earlier results. Update your records by video ID to avoid
   duplicates. If the **start** request fails before you get an ID, check Apify
   Console for an existing run before trying again.
+
+### Continue with a later batch
+
+After you check the first batch, start a **new paid run** for source rows
+101–200. Keep the source dataset unchanged.
+
+```python
+next_id = api.start_dataset_run(
+    ["AbCdEfGhIjKlMnOpQ"],
+    dataset_offset=100,
+    max_rows=100,
+    max_total_charge_usd=0.12,
+    languages=["en", "es"],
+    reuse_days=7,
+)
+print(next_id, flush=True)
+```
+
+- `dataset_offset` skips that many source rows, starting at zero. Supply
+  exactly one dataset ID with this option. Omit it for multiple datasets.
+  For batches of 100, use offsets 0, 100, 200 and so on. If 100 scanned rows
+  yield 80 videos after skips and duplicates, the next offset is still 100.
+- `max_total_charge_usd` sets [Apify's total run limit](https://docs.apify.com/api/v2/actors-runs-post)
+  in positive USD, including startup and residential proxy traffic. Omit it
+  to leave Apify's usual limits in place. Two $0.12 runs have separate limits
+  and can cost up to $0.24 together.
+- A run can scan the whole batch and stop before delivering all transcripts.
+  If polling times out, read the **existing ID** again. If the run ended early,
+  check the status message, recovery files and missing video IDs before moving
+  on. Starting the same batch again or encountering the same video in another
+  batch can incur another charge. Use matching languages and `reuse_days` from
+  the first run for cache hits. Every new run still incurs startup.
 
 ## Individual videos
 
