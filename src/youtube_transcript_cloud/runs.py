@@ -52,8 +52,9 @@ class DatasetResults:
 def request(token: str, path: str, body: dict | None = None):
     r = urllib.request.Request(
         API + path, data=None if body is None else json.dumps(body).encode(), method="GET" if body is None else "POST",
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+        headers={"Content-Type": "application/json",
                  "User-Agent": f"youtube-transcript-cloud/{__version__}"})
+    r.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(r, timeout=90) as answer:
             return json.load(answer)
@@ -105,9 +106,13 @@ def _poll(token: str, run_id: str, end: float) -> dict:
         time.sleep(min(0.25, max(0, end - time.monotonic())))
 
 
-def results(token: str, run_id: str, timeout: float) -> DatasetResults:
+def _validate_run_id(run_id: str) -> None:
     if not isinstance(run_id, str) or not RESOURCE_ID.fullmatch(run_id):
         raise ValueError("Provide the 17-character Apify run ID.")
+
+
+def results(token: str, run_id: str, timeout: float) -> DatasetResults:
+    _validate_run_id(run_id)
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout < 0:
         raise ValueError("timeout must be a nonnegative number of seconds.")
     end = time.monotonic() + timeout
@@ -133,6 +138,95 @@ def results(token: str, run_id: str, timeout: float) -> DatasetResults:
                 return snapshot
     except (ApifyError, OSError, HTTPException, ValueError) as exc:
         raise ApifyError(f"Could not read run {run_id} ({exc}). Retry dataset_results('{run_id}').") from exc
+
+
+def _validate_outcome(row: dict) -> None:
+    vid, outcome = row["videoId"], row["outcome"]
+    if outcome == "invalid":
+        if vid is not None or row["directOverlap"]:
+            raise ValueError
+    elif not isinstance(vid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{11}", vid):
+        raise ValueError
+    if outcome == "partial":
+        if not isinstance(row["cached"], bool):
+            raise ValueError
+    elif "cached" in row:
+        raise ValueError
+    if "billingStatus" in row:
+        allowed = {"review": ("confirmed", "unconfirmed", "incomplete"),
+                   "partial": ("unconfirmed", "incomplete"), "delivered": ("unconfirmed",)}
+        if row.get("cached") or row["billingStatus"] not in allowed.get(outcome, ()):
+            raise ValueError
+    if "recoveryKey" in row:
+        if (outcome not in ("delivered", "partial", "cached", "languages", "noCaptions", "failed")
+                or row["recoveryKey"] != f"recovery-{vid}.json"):
+            raise ValueError
+
+
+def _validate_report(report: dict) -> None:
+    """Reject incomplete reports and conflicting retry advice before returning the Actor's JSON."""
+    limit, scanned, rows = report["rowLimit"], report["scannedRows"], report["rows"]
+    if (type(limit) is not int or type(scanned) is not int or not 1 <= limit <= 1000
+            or not isinstance(rows, list) or len(rows) != scanned or scanned > limit):
+        raise ValueError
+    sources = report["datasets"]
+    if (not isinstance(sources, list) or not 1 <= len(sources) <= 10
+            or report["stopReason"] is not None and not isinstance(report["stopReason"], str)):
+        raise ValueError
+    positions = []
+    start = rows[0]["rowOffset"] if rows and len(sources) == 1 else 0
+    if type(start) is not int or start < 0:
+        raise ValueError
+    for number, source in enumerate(sources, 1):
+        count = source["scannedRows"]
+        if (type(source["datasetNumber"]) is not int or source["datasetNumber"] != number
+                or not isinstance(source["status"], str) or not source["status"]
+                or type(count) is not int or not 0 <= count <= scanned):
+            raise ValueError
+        positions.extend((number, start + i) for i in range(count))
+    if len(positions) != scanned:
+        raise ValueError
+    videos = {}
+    for position, row in zip(positions, rows):
+        vid, outcome = row["videoId"], row["outcome"]
+        if (type(row["datasetNumber"]) is not int or type(row["rowOffset"]) is not int
+                or (row["datasetNumber"], row["rowOffset"]) != position
+                or not isinstance(outcome, str) or not outcome
+                or row["duplicate"] is not (vid in videos) or not isinstance(row["directOverlap"], bool)):
+            raise ValueError
+        _validate_outcome(row)
+        if vid is None:
+            continue
+        details = {k: v for k, v in row.items() if k not in ("datasetNumber", "rowOffset", "duplicate")}
+        if videos.setdefault(vid, details) != details:
+            raise ValueError
+    if (report["unprocessedVideoIds"] != [v for v, r in videos.items() if r["outcome"] == "unprocessed"]
+            or report["reviewVideoIds"] != [v for v, r in videos.items()
+                                            if r["outcome"] == "review" or "billingStatus" in r or "recoveryKey" in r]):
+        raise ValueError
+
+
+def batch_report(token: str, run_id: str) -> dict:
+    _validate_run_id(run_id)
+    try:
+        run = _poll(token, run_id, time.monotonic())
+    except (ApifyError, OSError, HTTPException, ValueError):
+        raise ApifyError(f"Could not check run {run_id}. Retry batch_report('{run_id}').") from None
+    if run["status"] not in DONE:
+        raise ApifyError(f"Run {run_id} has not finished. Check batch_report('{run_id}') later.")
+    store = run.get("defaultKeyValueStoreId")
+    if not isinstance(store, str) or not RESOURCE_ID.fullmatch(store):
+        raise ApifyError(f"No valid output store for run {run_id}. Check dataset_results('{run_id}').")
+    try:
+        report = request(token, f"/key-value-stores/{store}/records/BATCH-REPORT.json")
+    except (ApifyError, OSError, HTTPException, ValueError):
+        raise ApifyError(f"BATCH-REPORT.json unavailable for run {run_id}. Check batch_report=True, storage access "
+                         f"and dataset_results('{run_id}') before starting another paid run.") from None
+    try:
+        _validate_report(report)
+    except (KeyError, TypeError, ValueError):
+        raise ApifyError(f"Invalid BATCH-REPORT.json for run {run_id}. Check output and charges before retrying.") from None
+    return report
 
 
 def call(token: str, actor: str, body: dict, timeout: float = 1800, *,

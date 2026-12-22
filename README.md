@@ -35,6 +35,8 @@ run_id = api.start_dataset_run(
     ["AbCdEfGhIjKlMnOpQ"],
     max_rows=100,
     max_total_charge_usd=0.12,
+    max_video_duration_seconds=600,
+    batch_report=True,
     languages=["en", "es"],
     reuse_days=7,
 )
@@ -76,6 +78,10 @@ for row in batch.errors:
 - Batches request captions and timestamps. By default they can return a fallback
   language. Use `strict_languages=True` to skip unmatched captions. Set
   `caption_type="manual"` or `"auto"` to require one type. See [caption selection](#caption-selection).
+- `max_video_duration_seconds=600` keeps whole videos up to and including ten
+  minutes. Longer videos and unknown lengths still count toward the scan but
+  have no transcript fee, even on a cache hit. Omit for any length. Startup and
+  proxy traffic can still cost money.
 - `reuse_days` defaults to zero. Choose 1–30 days to cache matching results in your
   Apify account. Keep the same ordered languages, strict setting and caption type.
   Switching modes can incur a new charge. Rows marked `cached` have no transcript fee.
@@ -86,11 +92,42 @@ for row in batch.errors:
   for `SUCCEEDED` and inspect the message and errors even then. `batch.items` holds
   all output rows so far, including import errors. `batch.videos` maps each returned
   video ID to its raw row, with `segments` for timestamped captions.
-  Compare expected IDs against that mapping to find missing results. Skipped input
-  rows and videos left unread at a cutoff may have no output row.
+  Skipped inputs and videos left unread at a cutoff may have no output row.
 - Each snapshot includes earlier results. Update your records by video ID to avoid
   duplicates. If the **start** request fails before you get an ID, check Apify
   Console for an existing run before trying again.
+
+### Reconcile a batch after a cutoff
+
+With `batch_report=True` the Actor saves `BATCH-REPORT.json` at no extra event
+charge. Read it by run ID after the run ends, including after a failure.
+
+```python
+from youtube_transcript_cloud import ApifyError
+
+try:
+    report = api.batch_report(run_id)
+except ApifyError as exc:
+    print(exc)  # Keep the run ID and inspect the existing output.
+else:
+    print(report["datasets"], report["stopReason"])
+    for row in report["rows"]:
+        print(row["datasetNumber"], row["rowOffset"], row["videoId"], row["outcome"])
+    print("Review first", report["reviewVideoIds"])
+    print("Unfinished", report["unprocessedVideoIds"])
+```
+
+Dataset numbers start at 1 in selection order after deduplication. Offsets are
+absolute and zero-based. Repeated IDs share one outcome. Check read errors and
+unvisited datasets separately. Only scanned positions appear.
+
+Check `reviewVideoIds` against charges and any `recoveryKey` in the run's key-value
+store. If `stopReason` is `billing`, check charges even with an empty review list.
+`unprocessedVideoIds` lists unfinished IDs once with no recorded transcript charge.
+It excludes review cases, failed lookups, exclusions and partial transcripts.
+The method uses only GET requests and never retries paid work. A running job,
+missing report, unreadable store or invalid report raises `ApifyError`. Keep the
+same ID for `dataset_results` and check Console before starting another run.
 
 ### Continue with a later batch
 
@@ -103,6 +140,8 @@ next_id = api.start_dataset_run(
     dataset_offset=100,
     max_rows=100,
     max_total_charge_usd=0.12,
+    max_video_duration_seconds=600,
+    batch_report=True,
     languages=["en", "es"],
     reuse_days=7,
 )

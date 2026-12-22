@@ -219,18 +219,23 @@ class YouTubeTranscriptApi:
                           languages: Iterable[str] = ("en",), reuse_days: int = 0,
                           dataset_offset: int | None = None, dataset_url_field: str | None = None,
                           max_total_charge_usd: float | None = None,
-                          strict_languages: bool = False, caption_type: str = "any") -> str:
+                          strict_languages: bool = False, caption_type: str = "any",
+                          batch_report: bool = False, max_video_duration_seconds: int | None = None) -> str:
         """Start one caption-only run and save its ID for dataset_results.
 
         dataset_offset skips source rows in one dataset. dataset_url_field selects one exact
         top-level video URL column across datasets. max_total_charge_usd caps this run's total
         charge on Apify, including startup and proxy use. A limit can leave results incomplete.
         Set strict_languages for exact regional tags and caption_type to manual, auto or any.
+        Set batch_report to retrieve per-row outcomes later with batch_report(run_id).
+        max_video_duration_seconds excludes longer videos and those of unknown duration.
         """
         if type(max_rows) is not int or not 1 <= max_rows <= 1000:
             raise ValueError("max_rows must be an integer from 1 to 1000.")
         if type(reuse_days) is not int or not 0 <= reuse_days <= 30:
             raise ValueError("reuse_days must be an integer from 0 to 30.")
+        if not isinstance(batch_report, bool):
+            raise ValueError("batch_report must be a boolean.")
         datasets = list(islice(dataset_ids, 11)) if not isinstance(dataset_ids, str) else [dataset_ids]
         if not 1 <= len(datasets) <= 10 or any(
                 not isinstance(d, str) or not runs.RESOURCE_ID.fullmatch(d) for d in datasets):
@@ -243,6 +248,12 @@ class YouTubeTranscriptApi:
             **selection(codes, strict_languages, caption_type),
             "includeTimestamps": True, "speechToText": False, "reuseDays": reuse_days,
         }
+        if batch_report:
+            body["batchReport"] = True
+        if max_video_duration_seconds is not None:
+            if type(max_video_duration_seconds) is not int or max_video_duration_seconds < 1:
+                raise ValueError("max_video_duration_seconds must be a positive integer.")
+            body["maxVideoDurationSeconds"] = max_video_duration_seconds
         if dataset_offset is not None:
             if type(dataset_offset) is not int or dataset_offset < 0:
                 raise ValueError("dataset_offset must be a nonnegative integer.")
@@ -259,6 +270,10 @@ class YouTubeTranscriptApi:
     def dataset_results(self, run_id: str, *, timeout: float = 1800) -> runs.DatasetResults:
         """Read an existing run. Use timeout=0 for a snapshot without waiting for completion."""
         return runs.results(self.token, run_id, timeout)
+
+    def batch_report(self, run_id: str) -> dict:
+        """Read a finished run's BATCH-REPORT.json. Raise ApifyError if unavailable. Never start work."""
+        return runs.batch_report(self.token, run_id)
 
     def run(self, videos: Iterable[str], languages: Iterable[str] = ("en",), timestamps: bool = True, *,
             strict_languages: bool = False, caption_type: str = "any") -> list[dict]:

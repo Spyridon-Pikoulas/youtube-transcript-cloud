@@ -1,5 +1,6 @@
 import io
 import json
+import urllib.error
 import urllib.request
 
 import pytest
@@ -120,6 +121,8 @@ def test_only_run_ids_can_be_used_to_resume(transport, run_id):
     api, _, calls = transport
     with pytest.raises(ValueError):
         api.dataset_results(run_id)
+    with pytest.raises(ValueError):
+        api.batch_report(run_id)
     assert not calls
 
 
@@ -217,6 +220,8 @@ def test_exact_url_column_in_mixed_exports(transport, name):
 
 @pytest.mark.parametrize("options", [
     *({"dataset_offset": bad} for bad in (-1, False, 2.5, "1")),
+    *({"batch_report": bad} for bad in (None, 0, 1, "true", [])),
+    *({"max_video_duration_seconds": bad} for bad in (-1, 0, False, True, 2.5, "60")),
     *({"dataset_url_field": bad} for bad in ("", " url", "url\n", "0link", "link.url", "url,id",
                                              "url[1]", "café", "-url", "u" * 129, True, 1, ["url"])),
     *({"max_total_charge_usd": bad} for bad in (0, -0.5, True, "1", float("nan"), float("inf"), 10 ** 400)),
@@ -268,3 +273,196 @@ def test_bad_language_options_stop_before_paid_requests(transport, options):
     with pytest.raises(ValueError):
         api.run([ID], **options)
     assert not calls
+
+
+STORE = "0123456789abcdefg"
+RECORD = f"key-value-stores/{STORE}/records/BATCH-REPORT.json"
+
+
+def stored(status="SUCCEEDED", store=STORE):
+    run = reply(status)
+    run["data"]["defaultKeyValueStoreId"] = store
+    return run
+
+
+def report():
+    pending = "abcdefghijk"
+    recovery = "ZYXWVUTSRQP"
+    rows = [
+        {"videoId": ID, "outcome": "delivered", "billingStatus": "unconfirmed"},
+        {"videoId": recovery, "outcome": "delivered", "recoveryKey": f"recovery-{recovery}.json"},
+        {"videoId": pending, "outcome": "unprocessed"},
+        {"videoId": pending, "outcome": "unprocessed"},
+        {"videoId": None, "outcome": "invalid"},
+    ]
+    return {
+        "rowLimit": 5, "scannedRows": 5, "stopReason": "billing",
+        "datasets": [{"datasetNumber": 1, "scannedRows": 5, "status": "rowLimit"}],
+        "rows": [dict(row, datasetNumber=1, rowOffset=10 + i, duplicate=i == 3, directOverlap=False)
+                 for i, row in enumerate(rows)],
+        "unprocessedVideoIds": [pending], "reviewVideoIds": [ID, recovery],
+    }
+
+
+def test_one_capped_start_then_read_only_rows_and_report(transport):
+    api, answers, calls = transport
+    answers.extend([reply("READY"), stored("RUNNING"), stored(), [GOOD], stored(), report()])
+    run_id = api.start_dataset_run(DATASET, dataset_offset=10, max_rows=5, batch_report=True,
+                                   max_total_charge_usd=.01, max_video_duration_seconds=1)
+    assert calls == [("POST", "acts/pikoulas~youtube-transcripts/runs?maxTotalChargeUsd=0.01", {
+        "datasetIds": [DATASET], "maxDatasetRows": 5, "datasetOffset": 10, "batchReport": True,
+        "maxVideoDurationSeconds": 1, "languages": ["en"], "includeTimestamps": True,
+        "speechToText": False, "reuseDays": 0,
+    })]
+    with pytest.raises(ApifyError, match=f"batch_report\\('{RUN}'\\)"):
+        api.batch_report(run_id)
+    assert api.dataset_results(run_id).items == [GOOD]
+    assert api.batch_report(run_id) == report()
+    assert all(c[0] == "GET" and c[2] is None for c in calls[1:])
+    assert [c[1] for c in calls[1:]] == [f"actor-runs/{RUN}?waitForFinish=0", f"actor-runs/{RUN}?waitForFinish=60",
+                                       f"datasets/{OTHER}/items?offset=0&limit=100",
+                                       f"actor-runs/{RUN}?waitForFinish=0", RECORD]
+    assert not answers
+
+
+@pytest.mark.parametrize("status", ["TIMED-OUT", "FAILED", "ABORTED"])
+def test_failed_runs_can_have_reports_and_recovery_files(transport, status):
+    api, answers, calls = transport
+    answers.extend([stored(status), report()])
+    result = api.batch_report(RUN)
+    assert result["rows"][1]["recoveryKey"] == "recovery-ZYXWVUTSRQP.json"
+    assert result["reviewVideoIds"] == [ID, "ZYXWVUTSRQP"] and result["unprocessedVideoIds"] == ["abcdefghijk"]
+    assert len(calls) == 2 and calls[-1] == ("GET", RECORD, None)
+
+
+@pytest.mark.parametrize("bad_run", [reply("SUCCEEDED"), {"data": None}, TimeoutError(),
+                                      {"data": {**stored()["data"], "id": OTHER}},
+                                      stored(store=STORE + "/../private"), stored(store=STORE + "?token=bad")])
+def test_report_rejects_bad_run_or_store_before_record_read(transport, bad_run):
+    api, answers, calls = transport
+    answers.append(bad_run)
+    with pytest.raises(ApifyError, match=RUN):
+        api.batch_report(RUN)
+    assert calls == [("GET", f"actor-runs/{RUN}?waitForFinish=0", None)]
+
+
+@pytest.mark.parametrize("error", [403, 404, 500, None])
+def test_missing_or_unreadable_report_is_not_an_empty_report(transport, error):
+    api, answers, calls = transport
+    failure = (urllib.error.HTTPError("url", error, "private", {}, io.BytesIO(b'{"error":{"message":"private"}}'))
+               if error else TimeoutError("private"))
+    empty = {"rowLimit": 5, "scannedRows": 0, "rows": [], "stopReason": None,
+             "datasets": [{"datasetNumber": 1, "status": "readError", "scannedRows": 0}],
+             "reviewVideoIds": [], "unprocessedVideoIds": []}
+    answers.extend([stored(), failure, stored(), empty])
+    with pytest.raises(ApifyError, match=RUN) as exc:
+        api.batch_report(RUN)
+    assert "private" not in str(exc.value)
+    assert api.batch_report(RUN) == empty
+    assert all(c[0] == "GET" for c in calls)
+
+
+@pytest.mark.parametrize("bad", [
+    None, [], {}, {"rows": []}, dict(report(), rowLimit=1001), dict(report(), scannedRows=4),
+    dict(report(), rows=[{}] * 5), dict(report(), datasets=[]),
+    dict(report(), reviewVideoIds=[]), dict(report(), unprocessedVideoIds=[ID]),
+    dict(report(), unprocessedVideoIds=["abcdefghijk"] * 2),
+])
+def test_never_offer_inconsistent_retry_information(transport, bad):
+    api, answers, calls = transport
+    answers.extend([stored(), bad])
+    with pytest.raises(ApifyError, match=RUN):
+        api.batch_report(RUN)
+    assert len(calls) == 2 and calls[-1] == ("GET", RECORD, None)
+
+
+@pytest.mark.parametrize("changes", [
+    {"recoveryKey": "../input"}, {"rowOffset": 10}, {"videoId": []}, {"datasetNumber": True},
+    {"videoId": "abcdefghijk", "outcome": "unprocessed", "recoveryKey": "recovery-abcdefghijk.json"},
+])
+def test_invalid_report_positions_and_recovery_keys(transport, changes):
+    api, answers, calls = transport
+    doc = report()
+    doc["rows"][1].update(changes)
+    answers.extend([stored(), doc])
+    with pytest.raises(ApifyError, match=RUN):
+        api.batch_report(RUN)
+    assert len(calls) == 2
+
+
+def one_video(*rows):
+    source = {"datasetNumber": 1, "scannedRows": len(rows), "status": "finished"}
+    return {
+        "rowLimit": 10, "scannedRows": len(rows), "stopReason": None, "datasets": [source],
+        "rows": [dict(row, datasetNumber=1, rowOffset=i, duplicate=i > 0, directOverlap=False)
+                 for i, row in enumerate(rows)],
+        "reviewVideoIds": [], "unprocessedVideoIds": [],
+    }
+
+
+@pytest.mark.parametrize("extra", [
+    {"billingStatus": "unconfirmed"}, {"recoveryKey": "../input"}, {"cached": False},
+    {"billingStatus": "unconfirmed", "recoveryKey": "bogus"},
+])
+def test_invalid_source_rows_cannot_hide_delivery_fields(transport, extra):
+    api, answers, calls = transport
+    answers.extend([stored(), one_video(dict(extra, videoId=None, outcome="invalid"))])
+    with pytest.raises(ApifyError, match=RUN):
+        api.batch_report(RUN)
+    assert len(calls) == 2
+
+
+def test_unprocessed_cannot_be_a_cache_hit(transport):
+    api, answers, _ = transport
+    doc = one_video(dict(videoId=ID, outcome="unprocessed", cached=True))
+    doc["unprocessedVideoIds"] = [ID]
+    answers.extend([stored(), doc])
+    with pytest.raises(ApifyError, match=RUN):
+        api.batch_report(RUN)
+
+
+@pytest.mark.parametrize("first,second", [
+    (dict(outcome="review", billingStatus="confirmed"), dict(billingStatus="unconfirmed")),
+    (dict(outcome="delivered", billingStatus="unconfirmed"), dict(recoveryKey=f"recovery-{ID}.json")),
+    (dict(outcome="partial", cached=True), dict(cached=False)),
+    (dict(outcome="unprocessed"), dict(directOverlap=True)),
+])
+def test_duplicates_must_agree_on_delivery_and_review_details(transport, first, second):
+    api, answers, _ = transport
+    row = dict(first, videoId=ID)
+    doc = one_video(row, row)
+    if "billingStatus" in first:
+        doc["reviewVideoIds"] = [ID]
+    if first["outcome"] == "unprocessed":
+        doc["unprocessedVideoIds"] = [ID]
+    doc["rows"][1].update(second)
+    answers.extend([stored(), doc])
+    with pytest.raises(ApifyError, match=RUN):
+        api.batch_report(RUN)
+
+
+@pytest.mark.parametrize("fields", [
+    dict(outcome="review", billingStatus="confirmed"), dict(outcome="review"),
+    dict(outcome="partial", cached=False, billingStatus="incomplete", recoveryKey=f"recovery-{ID}.json"),
+    dict(outcome="partial", cached=True, recoveryKey=f"recovery-{ID}.json"),
+    dict(outcome="noCaptions", recoveryKey=f"recovery-{ID}.json"),
+])
+def test_consistent_duplicate_review_rows_are_preserved(transport, fields):
+    api, answers, _ = transport
+    row = dict(fields, videoId=ID)
+    doc = one_video(row, row)
+    doc["reviewVideoIds"] = [ID]
+    answers.extend([stored(), doc])
+    assert api.batch_report(RUN) == doc
+
+
+def test_report_redirect_cannot_forward_bearer_token(monkeypatch):
+    def redirect(request, timeout):
+        handler = urllib.request.HTTPRedirectHandler()
+        redirected = handler.redirect_request(request, None, 302, "", {}, "https://example.org/file")
+        assert request.get_header("Authorization") == "Bearer token"
+        assert redirected.get_header("Authorization") is None
+        return io.BytesIO(json.dumps(stored() if "actor-runs/" in request.full_url else report()).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", redirect)
+    assert YouTubeTranscriptApi("token").batch_report(RUN) == report()
