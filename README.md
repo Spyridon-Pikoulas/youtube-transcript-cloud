@@ -67,10 +67,12 @@ for row in batch.errors:
   Each row needs a YouTube video link in `url` or `videoUrl`, or an 11-character
   `videoId`. The Actor skips ambiguous identifiers, comments, playlists and channels.
   It processes each distinct video once per run.
-- These batches request captions and timestamps only. The Actor may return a video's
-  own language when none of the preferred languages exists. `reuse_days` defaults to
-  zero. Choose 1–30 days to cache matching results in your Apify account for future
-  runs. Rows marked `cached` have no transcript fee.
+- Batches request captions and timestamps. By default they can return a fallback
+  language. Use `strict_languages=True` to skip unmatched captions. Set
+  `caption_type="manual"` or `"auto"` to require one type. See [caption selection](#caption-selection).
+- `reuse_days` defaults to zero. Choose 1–30 days to cache matching results in your
+  Apify account. Keep the same ordered languages, strict setting and caption type.
+  Switching modes can incur a new charge. Rows marked `cached` have no transcript fee.
 - `timeout` controls how long to wait for the run, in seconds. The default is
   1,800. Use zero for a snapshot. Reading the output takes additional time.
   The run continues when you stop waiting.
@@ -140,20 +142,57 @@ dataset workflow for jobs that may outlast the five-minute synchronous endpoint.
 `api.run(videos)` returns the raw rows, including titles, channels, publication dates
 and available languages. Watch links with playlist parameters select just the video.
 
+### Caption selection
+
+On the default Actor, `fetch` and `fetch_all` request only your language families in
+preference order. The CLI uses the same policy. Both `en` and `en-GB` accept other English
+variants. The first matching language wins, with manual captions preferred within it.
+If no family matches, `fetch` raises `NoTranscriptFound` and `fetch_all` returns the
+exception for that video. No captions at all gives `TranscriptsDisabled`.
+
+For an exact regional tag, use `run` or `start_dataset_run` with `strict_languages=True`.
+This example requests only manually written Brazilian Portuguese captions.
+
+```python
+rows = api.run(
+    ["dQw4w9WgXcQ"],
+    languages=["pt-BR"],
+    strict_languages=True,
+    caption_type="manual",
+)
+for row in rows:
+    if row.get("error"):
+        print(row["error"], row.get("availableLanguages"))
+    else:
+        print(row["language"], row["text"])
+```
+
+- A bare code like `pt` accepts regional variants. A tag like `pt-BR` or `zh-Hant`
+  requires the exact tag in strict mode. Use hyphens. Codes ignore case.
+  The default language list is `["en"]`. Caption type defaults to `"any"`.
+- In strict mode, a missing match has no caption fee. Startup and any residential
+  traffic still cost money. A match in this one-video example costs $0.00105 at
+  default memory before proxy fees. A miss costs $0.00005 before proxy fees.
+- Raw `run`, dataset imports and the YouTube MCP tool keep language fallback by
+  default. A returned fallback can be billed. Custom Actors keep the original
+  request format unless you opt into new settings. They may charge for captions
+  that the compatibility methods reject.
+
 ### Moving from youtube-transcript-api
 
 Use `from youtube_transcript_cloud import YouTubeTranscriptApi` for the
 common [youtube-transcript-api](https://github.com/jdepoix/youtube-transcript-api)
 workflows. The constructor accepts `apify_token` or uses the environment.
 
-- `fetch` accepts regional variants such as `en-GB` for `en`. If the Actor delivers
-  a fallback in a different language, that caption can be billed even though
-  `fetch` raises `NoTranscriptFound`. Use `run` to keep the fallback.
 - `api.list(video_id)` reads one English-first transcript and can incur a caption
-  charge. Its matching track's `fetch()` reuses that result. Fetching another track
-  starts another run. Use `find_transcript`, `find_manually_created_transcript` or
-  `find_generated_transcript` on the returned list. The Actor prefers a manual track
-  when both types exist in a requested language.
+  charge. Its matching track's `fetch()` reuses that result. Use `find_transcript`,
+  `find_manually_created_transcript` or `find_generated_transcript` on the list.
+- Fetching another track normally starts a run for its language and type. With the
+  default Actor, if manual `en-US` precedes manual `en`, requesting the listed
+  manual `en` would select `en-US`. In that case `track.fetch()` raises
+  `NoTranscriptFound` before a new run. If tracks change between listing and
+  fetching, the client can reject a mismatch only after delivery and a caption
+  fee may still apply.
 - `FetchedTranscript` exposes `language_code`, `is_generated` and `to_raw_data()`.
   The `formatters` module provides `JSONFormatter`, `PrettyPrintFormatter`,
   `TextFormatter`, `SRTFormatter` and `WebVTTFormatter`.

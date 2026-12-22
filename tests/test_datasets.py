@@ -229,3 +229,29 @@ def test_capped_start_timeout_never_retries_without_the_limit(transport):
     with pytest.raises(ApifyError, match="Apify Console"):
         api.start_dataset_run([DATASET], max_rows=100, dataset_offset=200, max_total_charge_usd=0.12)
     assert len(calls) == 1 and calls[0][1].endswith("?maxTotalChargeUsd=0.12")
+
+
+def test_strict_dataset_uses_exact_tag_type_offset_budget_and_one_post(transport):
+    api, answers, calls = transport
+    answers.append(reply("READY"))
+    assert api.start_dataset_run(DATASET, max_rows=5, dataset_offset=10, max_total_charge_usd=.01,
+                                 languages=["pt-BR"], strict_languages=True, caption_type="manual") == RUN
+    assert calls == [("POST", "acts/pikoulas~youtube-transcripts/runs?maxTotalChargeUsd=0.01", {
+        "datasetIds": [DATASET], "maxDatasetRows": 5, "languages": ["pt-BR"],
+        "strictLanguages": True, "captionType": "manual", "datasetOffset": 10,
+        "includeTimestamps": True, "speechToText": False, "reuseDays": 0,
+    })]
+
+
+@pytest.mark.parametrize("options", [
+    {"strict_languages": "true"}, {"caption_type": "automatic"},
+    {"strict_languages": True, "languages": ["en", "pt_BR"]},
+    {"strict_languages": True, "languages": [""]}, {"strict_languages": True, "languages": []},
+])
+def test_bad_language_options_stop_before_paid_requests(transport, options):
+    api, _, calls = transport
+    with pytest.raises(ValueError):
+        api.start_dataset_run(DATASET, max_rows=5, **options)
+    with pytest.raises(ValueError):
+        api.run([ID], **options)
+    assert not calls
