@@ -64,9 +64,15 @@ for row in batch.errors:
   rows and duplicates. Its range is 1–1,000. Repeated dataset IDs are read once.
 - Use video rows from [YouTube Scraper by Pikoulas](https://apify.com/pikoulas/youtube)
   or [YouTube Scraper by Streamers](https://apify.com/streamers/youtube-scraper).
-  Each row needs a YouTube video link in `url` or `videoUrl`, or an 11-character
+  By default each row needs a YouTube video link in `url` or `videoUrl`, or an 11-character
   `videoId`. The Actor skips ambiguous identifiers, comments, playlists and channels.
   It processes each distinct video once per run.
+- **Mixed exports.** If `url` points to a product and `recordingUrl` holds its demo,
+  add `dataset_url_field="recordingUrl"` to each batch. This selects the exact
+  top-level column in every dataset. Only one YouTube video URL per cell qualifies.
+  Blank cells, bare IDs and joined links are skipped without trying other columns.
+  Comment and non-video rows stay excluded. Names are case-sensitive, 1–128 ASCII
+  letters, digits, underscores or hyphens, starting with a letter or underscore.
 - Batches request captions and timestamps. By default they can return a fallback
   language. Use `strict_languages=True` to skip unmatched captions. Set
   `caption_type="manual"` or `"auto"` to require one type. See [caption selection](#caption-selection).
@@ -241,10 +247,21 @@ Generic media pages are limited to one recording. For video transcription and po
 `max_minutes` limits the preview to a positive whole number of minutes.
 Podcast feeds can use extensionless URLs such as `https://feeds.simplecast.com/abcdef12`.
 
-The tools label partial transcripts and show the reported stop reason and billing
-warnings above the available text. If a speech tool loses its connection after receiving
-a run ID, open the Apify Console link in the error to recover the result. Repeating a
-tool call can incur another charge.
+**Limit spending per call.** All five tools accept `max_total_charge_usd` as a
+positive number. For example, call `transcribe_video` with these arguments.
+
+```json
+{"url": "https://example.org/talk.mp3", "max_minutes": 2, "max_total_charge_usd": 0.02}
+```
+
+Replace the URL with a public recording. Two Whisper minutes cost $0.010
+including the $0.004 start at 8 GB. Proxy traffic also counts toward the $0.02
+limit. A tight budget can leave partial text or no result. Omit the dollar
+limit to keep Apify's usual limits.
+
+The tools show reported interruptions and billing warnings above the available
+text. Check the run link when provided, or look in Apify Console if the connection
+failed before you got a run ID. Each repeat starts another paid run with its own limit.
 
 ## What you pay
 

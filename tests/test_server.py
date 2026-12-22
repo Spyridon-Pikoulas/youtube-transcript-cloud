@@ -198,3 +198,87 @@ def test_billing_warning_from_run_status_and_result_survives_mcp_formatting(monk
     text = server.spoken(Token(), "transcribe_video", {"url": "https://cdn.example.com/file.wav"})
     assert "Billing incomplete" in text and "Unconfirmed proxy charge" in text
     assert run_id in text and text.endswith(ITEM["text"])
+
+
+EXAMPLES = {
+    "get_youtube_transcript": {"video": ITEM["videoId"], "languages": ["es", "en"]},
+    "get_instagram_transcript": {"reel": "C9xyX2_abcd"},
+    "get_tiktok_transcript": {"video": "7456789012345678901", "speech_to_text": True},
+    "transcribe_video": {"url": "https://cdn.example.com/file.wav", "max_minutes": 3},
+    "get_podcast_transcript": {"episode": "https://feeds.simplecast.com/abcdef12"},
+}
+
+
+def tool(name, **options):
+    request = {"method": "tools/call", "id": 1, "params": {"name": name, "arguments": {**EXAMPLES[name], **options}}}
+    result = server.answer(request, lambda: server.YouTubeTranscriptApi("token"))["result"]
+    return result["isError"], result["content"][0]["text"]
+
+
+def test_all_tools_advertise_optional_positive_usd_limit():
+    assert {t["name"] for t in server.TOOLS} == EXAMPLES.keys()
+    for spec in server.TOOLS:
+        schema = spec["inputSchema"]
+        limit = schema["properties"]["max_total_charge_usd"]
+        assert limit["type"] == "number" and limit["exclusiveMinimum"] == 0
+        assert "max_total_charge_usd" not in schema["required"]
+
+
+@pytest.mark.parametrize("name", EXAMPLES)
+def test_one_capped_start_then_read_only_gets_with_cutoff_warning(monkeypatch, name):
+    run_id, note = "abc123def456ghi78", "Stopped at the spending limit."
+    answers = [{"data": {"id": run_id, "status": "RUNNING"}},
+               {"data": {"id": run_id, "status": "SUCCEEDED", "statusMessage": note, "defaultDatasetId": "out"}},
+               [ITEM]]
+    calls = []
+
+    def open_url(request, timeout):
+        calls.append((request.get_method(), request.full_url, json.loads(request.data) if request.data else None))
+        return io.BytesIO(json.dumps(answers.pop(0)).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", open_url)
+    failed, text = tool(name, timestamps=True, max_total_charge_usd=.01)
+    assert not failed and "[00:00] hi" in text and note in text and run_id in text
+    assert [method for method, *_ in calls] == ["POST", "GET", "GET"]
+    _, url, body = calls[0]
+    assert url.endswith("/runs?waitForFinish=60&maxTotalChargeUsd=0.01")
+    assert not {"max_total_charge_usd", "maxTotalChargeUsd"} & body.keys()
+    assert body["includeTimestamps"]
+    if name == "get_youtube_transcript":
+        assert body["videos"] == ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"]
+        assert body["languages"] == ["es", "en"] and not body["speechToText"]
+    assert calls[1][1].endswith(f"/actor-runs/{run_id}?waitForFinish=60")
+    assert calls[2][1].endswith("/datasets/out/items?clean=1")
+
+
+@pytest.mark.parametrize("name", EXAMPLES)
+def test_reject_invalid_or_misspelled_mcp_limits_before_network(monkeypatch, name):
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **k: pytest.fail("unexpected paid run"))
+    for bad in (None, 0, False, True, -1, "0.1", float("inf"), float("nan"), 10 ** 400):
+        failed, text = tool(name, max_total_charge_usd=bad)
+        assert failed and "max_total_charge_usd" in text
+    assert tool(name, maxTotalChargeUsd=.01)[0]
+
+
+@pytest.mark.parametrize("name", EXAMPLES)
+def test_capped_start_timeout_never_resubmits(monkeypatch, name):
+    calls = []
+
+    def timeout_start(request, timeout):
+        calls.append(request.full_url)
+        raise TimeoutError()
+
+    monkeypatch.setattr("urllib.request.urlopen", timeout_start)
+    failed, text = tool(name, max_total_charge_usd=.00005)
+    assert failed and "Check Apify Console" in text
+    assert len(calls) == 1 and calls[0].endswith("&maxTotalChargeUsd=0.00005")
+
+
+@pytest.mark.parametrize("rows", [[], [{"error": "Insufficient budget."}]])
+def test_cutoff_without_text_keeps_run_link_and_reason(monkeypatch, rows):
+    run_id = "abc123def456ghi78"
+    answers = [{"data": {"id": run_id, "status": "SUCCEEDED", "defaultDatasetId": "out",
+                         "statusMessage": "Spending limit reached."}}, rows]
+    monkeypatch.setattr(server.runs, "request", lambda *a: answers.pop(0))
+    failed, text = tool("get_youtube_transcript", max_total_charge_usd=.00005)
+    assert failed and "Spending limit reached." in text and f"https://console.apify.com/actors/runs/{run_id}" in text

@@ -69,13 +69,17 @@ def request(token: str, path: str, body: dict | None = None):
         raise ApifyError(f"Could not read the Apify response ({type(e).__name__}).{advice}") from None
 
 
-def start(token: str, actor: str, body: dict, *, max_total_charge_usd: float | None = None) -> str:
-    path = f"/acts/{actor}/runs"
+def _run_path(actor: str, max_total_charge_usd: float | None, *, wait: bool = False) -> str:
+    params = ["waitForFinish=60"] if wait else []
     if max_total_charge_usd is not None:
         if type(max_total_charge_usd) not in (int, float) or not 0 < max_total_charge_usd <= sys.float_info.max:
             raise ValueError("max_total_charge_usd must be a positive finite number.")
-        path += f"?maxTotalChargeUsd={Decimal(str(max_total_charge_usd)):f}"
-    response = request(token, path, body)
+        params.append(f"maxTotalChargeUsd={Decimal(str(max_total_charge_usd)):f}")
+    return f"/acts/{actor}/runs" + ("?" + "&".join(params) if params else "")
+
+
+def start(token: str, actor: str, body: dict, *, max_total_charge_usd: float | None = None) -> str:
+    response = request(token, _run_path(actor, max_total_charge_usd), body)
     data = response.get("data") if isinstance(response, dict) else None
     run_id = data.get("id") if isinstance(data, dict) else None
     if not isinstance(run_id, str) or not RESOURCE_ID.fullmatch(run_id):
@@ -131,10 +135,11 @@ def results(token: str, run_id: str, timeout: float) -> DatasetResults:
         raise ApifyError(f"Could not read run {run_id} ({exc}). Retry dataset_results('{run_id}').") from exc
 
 
-def call(token: str, actor: str, body: dict, timeout: float = 1800) -> list[dict]:
+def call(token: str, actor: str, body: dict, timeout: float = 1800, *,
+         max_total_charge_usd: float | None = None) -> list[dict]:
     """The run's dataset items once it succeeds. A run still going at `timeout` is left to finish, its
     items then in the Apify console."""
-    response = request(token, f"/acts/{actor}/runs?waitForFinish=60", body)
+    response = request(token, _run_path(actor, max_total_charge_usd, wait=True), body)
     data = response.get("data") if isinstance(response, dict) else None
     run_id = data.get("id") if isinstance(data, dict) else None
     if not isinstance(run_id, str) or not run_id.isalnum():

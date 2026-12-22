@@ -217,11 +217,13 @@ class YouTubeTranscriptApi:
 
     def start_dataset_run(self, dataset_ids: Iterable[str], *, max_rows: int,
                           languages: Iterable[str] = ("en",), reuse_days: int = 0,
-                          dataset_offset: int | None = None, max_total_charge_usd: float | None = None,
+                          dataset_offset: int | None = None, dataset_url_field: str | None = None,
+                          max_total_charge_usd: float | None = None,
                           strict_languages: bool = False, caption_type: str = "any") -> str:
         """Start one caption-only run and save its ID for dataset_results.
 
-        dataset_offset skips source rows in one dataset. max_total_charge_usd caps this run's total
+        dataset_offset skips source rows in one dataset. dataset_url_field selects one exact
+        top-level video URL column across datasets. max_total_charge_usd caps this run's total
         charge on Apify, including startup and proxy use. A limit can leave results incomplete.
         Set strict_languages for exact regional tags and caption_type to manual, auto or any.
         """
@@ -247,6 +249,11 @@ class YouTubeTranscriptApi:
             if len(datasets) != 1:
                 raise ValueError("Provide exactly one dataset ID with dataset_offset.")
             body["datasetOffset"] = dataset_offset
+        if dataset_url_field is not None:
+            if not isinstance(dataset_url_field, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,127}", dataset_url_field):
+                raise ValueError("dataset_url_field must be one column name of 1–128 characters. "
+                                 "Start with an ASCII letter or underscore, then use ASCII letters, digits, _ or -.")
+            body["datasetUrlField"] = dataset_url_field
         return runs.start(self.token, self.actor, body, max_total_charge_usd=max_total_charge_usd)
 
     def dataset_results(self, run_id: str, *, timeout: float = 1800) -> runs.DatasetResults:

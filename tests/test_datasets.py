@@ -204,8 +204,21 @@ def test_offset_zero_is_explicit_and_does_not_change_default_spending(transport)
     assert path.endswith("/runs") and body["datasetOffset"] == 0
 
 
+@pytest.mark.parametrize("name", ["recordingUrl", "_URL-2", "V" * 128])
+def test_exact_url_column_in_mixed_exports(transport, name):
+    api, answers, calls = transport
+    answers.extend([reply("READY"), reply("READY")])
+    api.start_dataset_run([DATASET, OTHER], max_rows=10, dataset_url_field=name)
+    api.start_dataset_run(DATASET, max_rows=10, dataset_url_field=name, dataset_offset=10, max_total_charge_usd=.02)
+    assert [body["datasetUrlField"] for _, _, body in calls] == [name, name]
+    assert calls[0][2]["datasetIds"] == [DATASET, OTHER]
+    assert calls[1][2]["datasetOffset"] == 10 and calls[1][1].endswith("?maxTotalChargeUsd=0.02")
+
+
 @pytest.mark.parametrize("options", [
     *({"dataset_offset": bad} for bad in (-1, False, 2.5, "1")),
+    *({"dataset_url_field": bad} for bad in ("", " url", "url\n", "0link", "link.url", "url,id",
+                                             "url[1]", "café", "-url", "u" * 129, True, 1, ["url"])),
     *({"max_total_charge_usd": bad} for bad in (0, -0.5, True, "1", float("nan"), float("inf"), 10 ** 400)),
 ])
 def test_invalid_batch_controls_rejected_before_start(transport, options):
