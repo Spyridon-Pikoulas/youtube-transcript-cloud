@@ -73,6 +73,37 @@ for row in page["rows"]:
 The watchlist uses the default YouTube Actor only. The read tools check its Actor ID
 before opening the run's dataset or report. They never request another transcription.
 
+## Read one long video in passages
+
+Open the [YouTube passages example](https://apify.com/pikoulas/youtube-transcripts/examples/youtube-rag-passages)
+in Apify Console. Replace the sample with one video URL, keep **Chunks for AI**
+at 100 words and set a spending limit in **Run options** (e.g. $0.01). Start once.
+At 256 MB, startup costs $0.00005 and a caption transcript costs $0.001.
+Automatic residential traffic can add $0.0012 per started 100 KiB, even without text.
+
+Copy the 17-character run ID from the finished run's Console URL and the
+11-character `videoId` from **Passages for search and RAG**. These v0.8.0 calls
+read saved output without another paid start.
+
+```python
+from youtube_transcript_cloud import YouTubeTranscriptApi
+
+api = YouTubeTranscriptApi()
+run_id, video_id = input("Run ID: ").strip(), input("Video ID: ").strip()
+offset = 0
+while offset is not None:
+    page = api.channel_passages(run_id, video_id, offset=offset)
+    if page["checkBilling"]:
+        print("Check billing in Apify Console.")
+    print(page["passages"])
+    offset = page["nextOffset"]
+```
+
+In MCP, call `get_youtube_channel_passages` with `run_id` and `video_id`.
+Pass each `nextOffset` as `offset` until it is null. `get_youtube_transcript`
+starts a new paid full-text run. For `truncated: true`, read the full passage
+in the dataset. Export before the [run and dataset expire](https://docs.apify.com/storage#data-retention).
+
 ## Process a YouTube dataset
 
 Replace the example ID with a completed scraper run's `defaultDatasetId`.
