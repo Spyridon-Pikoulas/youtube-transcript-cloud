@@ -13,7 +13,7 @@ from itertools import islice
 from typing import Iterable, Iterator
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__, runs
+from . import __version__, runs, watch
 from .runs import ApifyError
 
 ACTOR = "pikoulas~youtube-transcripts"
@@ -214,6 +214,21 @@ class YouTubeTranscriptApi:
             raise ApifyError("No Apify API token: pass apify_token or set APIFY_TOKEN "
                              "(https://console.apify.com/settings/integrations)")
         self.timeout, self.actor = timeout, actor
+
+    def start_channel_run(self, channels: list[str], *, depth: int, memory: str,
+                          max_total_charge_usd: float) -> str:
+        """Start one paid caption check and return its run ID immediately."""
+        if self.actor != ACTOR:
+            raise ValueError("Channel monitoring requires pikoulas/youtube-transcripts.")
+        return watch.start(self.token, channels, depth, memory, max_total_charge_usd)
+
+    def channel_page(self, run_id: str, *, offset: int = 0) -> dict:
+        """Check status and read up to five output rows plus source and billing flags."""
+        return watch.page(self.token, run_id, offset)
+
+    def channel_passages(self, run_id: str, video_id: str, *, offset: int = 0) -> dict:
+        """Read up to three saved passages by video ID, without requesting another transcript."""
+        return watch.passages(self.token, run_id, video_id, offset)
 
     def start_dataset_run(self, dataset_ids: Iterable[str], *, max_rows: int,
                           languages: Iterable[str] = ("en",), reuse_days: int = 0,

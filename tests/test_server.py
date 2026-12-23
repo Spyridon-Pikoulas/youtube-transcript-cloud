@@ -215,9 +215,11 @@ def tool(name, **options):
     return result["isError"], result["content"][0]["text"]
 
 
-def test_all_tools_advertise_optional_positive_usd_limit():
-    assert {t["name"] for t in server.TOOLS} == EXAMPLES.keys()
+def test_single_recording_tools_advertise_optional_positive_usd_limit():
+    assert {t["name"] for t in server.TOOLS} == EXAMPLES.keys() | server.CHANNEL_TOOLS.keys()
     for spec in server.TOOLS:
+        if spec["name"] not in EXAMPLES:
+            continue
         schema = spec["inputSchema"]
         limit = schema["properties"]["max_total_charge_usd"]
         assert limit["type"] == "number" and limit["exclusiveMinimum"] == 0

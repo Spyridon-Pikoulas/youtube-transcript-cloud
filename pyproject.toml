@@ -1,7 +1,7 @@
 [project]
 name = "youtube-transcript-cloud"
 dynamic = ["version"]
-description = "YouTube captions from videos and Apify datasets, with a Python client, CLI and MCP tools for YouTube, TikTok, Instagram Reels, podcasts and recorded media"
+description = "YouTube captions from channels, videos and Apify datasets, with a Python client, CLI and MCP tools for YouTube, TikTok, Instagram Reels, podcasts and recorded media"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

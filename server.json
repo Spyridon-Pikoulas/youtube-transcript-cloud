@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.Spyridon-Pikoulas/youtube-transcript-cloud",
   "title": "Video Transcripts (cloud)",
-  "description": "Transcripts of YouTube, TikTok, Instagram Reels, podcasts and other videos, read on Apify",
-  "version": "0.7.0",
+  "description": "Watch YouTube channels and read transcripts for YouTube, TikTok, Reels, podcasts and videos",
+  "version": "0.8.0",
   "repository": {
     "url": "https://github.com/Spyridon-Pikoulas/youtube-transcript-cloud",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "youtube-transcript-cloud",
-      "version": "0.7.0",
+      "version": "0.8.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

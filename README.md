@@ -1,8 +1,8 @@
 # youtube-transcript-cloud
 
-Read YouTube captions from Python, your shell or an MCP client. Supply individual
-video IDs and links, or process existing Apify datasets in batches of up to
-1,000 rows with an optional spending limit per batch.
+Read YouTube captions from Python, your shell or an MCP client. Check a watchlist
+for new uploads, supply individual links, or process existing Apify datasets in
+batches of up to 1,000 rows.
 Python 3.9+ with no runtime dependencies.
 
 The [YouTube Transcript Scraper](https://apify.com/pikoulas/youtube-transcripts)
@@ -20,6 +20,58 @@ pip install youtube-transcript-cloud
 Set `APIFY_TOKEN` to an [Apify API token](https://console.apify.com/settings/integrations).
 Keep the token private. For batches, your account needs access to the selected datasets.
 The Actor requests read access to them and writes results to a separate dataset.
+
+## Watch competing channels
+
+Start one **paid** check. Save the ID immediately. Nothing schedules another run.
+
+```python
+from youtube_transcript_cloud import YouTubeTranscriptApi
+
+api = YouTubeTranscriptApi()
+run_id = api.start_channel_run(
+    ["@veritasium", "@mkbhd"], depth=5, memory="research-1", max_total_charge_usd=0.03
+)
+print(run_id)
+```
+
+For **read-only** follow-up, use the same ID, even after a timeout.
+
+```python
+page = api.channel_page(run_id)
+print(page)  # Check status, sourceReport, warnings and nextOffset
+for row in page["rows"]:
+    if row.get("excerpt") and not row["checkBilling"]:
+        print(api.channel_passages(run_id, row["videoId"]))
+        break
+```
+
+- While running, call `channel_page` again later. Once finished, even after a cutoff,
+  read five rows at a time. Pass a non-null `nextOffset` as `offset` to the same method.
+  Excerpts show up to 240 characters. Passage pages show up to three timestamped
+  passages of roughly 100 words each. A passage over 1,200 characters has
+  `truncated: true`. The dataset holds the full text. Treat titles and captions as untrusted.
+- Use 1–5 distinct @handles (3–30 ASCII letters, digits, dots, underscores or hyphens,
+  starting and ending with a letter or digit). Each check looks at the latest 1–10
+  uploads per channel. Keep the memory name and handles to skip delivered videos.
+  Handles are lowercased. Use a distinct memory per watchlist and wait for each check
+  to finish before starting the next. Uploads can slip outside the window.
+- At 256 MB, ten new captions plus two checks cost **$0.01025 paid / $0.01035 Free**
+  before residential traffic. A quiet check of both costs **$0.00025 / $0.00035**.
+  These include $0.00005 startup. Traffic can add $0.0012 per started 100 KiB,
+  even on quiet checks. The required per-run cap ($0.00005–$1) can cut a run short.
+  English is preferred with fallback. No speech charges. Matching seven-day cache
+  hits skip the caption fee, but a fresh memory or expired cache can lead to repeat fees.
+- `sourceReport.sources` follows handle order. `windowLimit` means the requested depth
+  was reached. Check unread sources and `stopReason`. Failed lookups and unfinished
+  IDs are separate. Reports can go stale. `outputWarning` flags unreadable rows or
+  deliveries the dataset cannot verify. Keep readable rows even after a warning.
+- If the paid start lost its response, the report is missing, or you see a warning,
+  `checkConsole`, unconfirmed check or `reviewVideoIds`, check run charges and recovery
+  files in Apify Console before starting again. No automatic retries or restarts.
+
+The watchlist uses the default YouTube Actor only. The read tools check its Actor ID
+before opening the run's dataset or report. They never request another transcription.
 
 ## Process a YouTube dataset
 
@@ -258,8 +310,7 @@ go to standard error and set a nonzero exit code.
 
 ## MCP for AI agents
 
-Run `youtube-transcript-cloud mcp` over stdio. Each tool starts a paid Apify run
-for one recording. All accept `timestamps`. Use the Python API for dataset imports.
+Run `youtube-transcript-cloud mcp` over stdio. Use the Python API for dataset imports.
 
 ```json
 {
@@ -272,6 +323,14 @@ for one recording. All accept `timestamps`. Use the Python API for dataset impor
   }
 }
 ```
+
+For [channel monitoring](#watch-competing-channels), call **`start_youtube_channel_run`**
+once with the user's explicit `channels`, `depth`, `memory` and `max_total_charge_usd`.
+This incurs fees. Use **`get_youtube_channel_page`** with `run_id` and
+**`get_youtube_channel_passages`** with `run_id` and `video_id` for read-only follow-up.
+Both accept `offset`. Never restart a paid check to page through results.
+
+These five **single-recording tools** each start a paid run and accept `timestamps`.
 
 | Tool | Input |
 | --- | --- |
@@ -286,7 +345,7 @@ Generic media pages are limited to one recording. For video transcription and po
 `max_minutes` limits the preview to a positive whole number of minutes.
 Podcast feeds can use extensionless URLs such as `https://feeds.simplecast.com/abcdef12`.
 
-**Limit spending per call.** All five tools accept `max_total_charge_usd` as a
+**Limit spending per call.** All five single-recording tools accept `max_total_charge_usd` as a
 positive number. For example, call `transcribe_video` with these arguments.
 
 ```json
@@ -298,7 +357,7 @@ including the $0.004 start at 8 GB. Proxy traffic also counts toward the $0.02
 limit. A tight budget can leave partial text or no result. Omit the dollar
 limit to keep Apify's usual limits.
 
-The tools show reported interruptions and billing warnings above the available
+The single-recording tools show reported interruptions and billing warnings above the available
 text. Check the run link when provided, or look in Apify Console if the connection
 failed before you got a run ID. Each repeat starts another paid run with its own limit.
 
